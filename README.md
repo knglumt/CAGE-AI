@@ -17,7 +17,7 @@ Terminal alternative: `python3 -m venv .venv && source .venv/bin/activate && pip
 Hidden folders/files (`.DS_Store`, `._S123.txt`) in the exam folder are ignored.
 
 ## Setup
-1. Edit `appconfig.json`: `llm_url` (Gemini endpoint, set by the LLM Settings tab), `api_key`, `model`.
+1. Edit `appconfig.json`: `llm_url` (OpenAI-compatible base URL; presets in the LLM Settings tab), `api_key`, `model`.
 2. Put the trained models (`*_best_<RefScore>.joblib`) in `MLModels/` next to `app.py`, or pick another folder with **ML models folder → Browse** in the AI tab (it shows how many models were found and warns before a run with none). If ML columns are blank, the red *Notes* line in the Manual tab and the Notes column of `Results/segment_scores.csv` give the reason.
 3. Exam folder layout: `Exam/Q1/RefCode.txt, RefCode2.txt, S12345.txt ...`, `Exam/Q2/...`, `Exam/QList/...`.
    A student file starting with `/*RefCode2*/` is graded against `RefCode2*`, otherwise against `RefCode`.

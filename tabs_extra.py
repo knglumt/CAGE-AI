@@ -11,7 +11,14 @@ from typing import Callable, Dict, List
 import modelcat
 from tooltip import tip
 
-GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+PRESETS = {
+    "Gemini": "https://generativelanguage.googleapis.com/v1beta/openai/",
+    "OpenAI": "https://api.openai.com/v1",
+    "OpenRouter": "https://openrouter.ai/api/v1",
+    "Local (Ollama)": "http://localhost:11434/v1",
+    "Custom": "",
+}
+GEMINI_URL = PRESETS["Gemini"]
 
 
 class ModelSelectionTab(ttk.Frame):
@@ -180,15 +187,22 @@ class SettingsTab(ttk.Frame):
         super().__init__(parent, padding=16)
         self.path, self.root = config_path, root
         cfg = self._read()
-        self.url = tk.StringVar(value=GEMINI_URL)
+        self.url = tk.StringVar(value=cfg.get("llm_url") or GEMINI_URL)
         self.key = tk.StringVar(value=cfg.get("api_key", ""))
         self.model = tk.StringVar(value=cfg.get("model", ""))
         self.temp = tk.StringVar(value=str(cfg.get("temperature", 0)))
         self.rpm = tk.StringVar(value=str(cfg.get("requests_per_minute", 20)))
         self.workers = tk.StringVar(value=str(cfg.get("llm_workers", 2)))
 
-        ttk.Label(self, text="LLM settings (Gemini)", font=("TkDefaultFont", 11, "bold")).grid(
+        ttk.Label(self, text="LLM settings", font=("TkDefaultFont", 11, "bold")).grid(
             row=0, column=0, columnspan=3, sticky="w", pady=(0, 10))
+        ttk.Label(self, text="Provider preset:").grid(row=1, column=0, sticky="w", pady=3)
+        pre = ttk.Combobox(self, state="readonly", values=list(PRESETS), width=30)
+        pre.grid(row=1, column=1, sticky="w", padx=6)
+        pre.set(next((k for k, v in PRESETS.items() if v and v.rstrip("/") == self.url.get().rstrip("/")), "Custom"))
+        pre.bind("<<ComboboxSelected>>", lambda e: PRESETS[pre.get()] and self.url.set(PRESETS[pre.get()]))
+        ttk.Label(self, text="API address (URL):").grid(row=2, column=0, sticky="w", pady=3)
+        ttk.Entry(self, textvariable=self.url, width=70).grid(row=2, column=1, columnspan=2, sticky="we", padx=6)
         ttk.Label(self, text="API key:").grid(row=3, column=0, sticky="w", pady=3)
         self.key_entry = ttk.Entry(self, textvariable=self.key, width=70, show="*")
         self.key_entry.grid(row=3, column=1, sticky="we", padx=6)
