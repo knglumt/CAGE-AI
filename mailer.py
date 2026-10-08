@@ -9,7 +9,7 @@ import time
 from email.message import EmailMessage
 from typing import Callable, List, Optional, Tuple
 
-from segments import parse_segments, ref_for_annotated, list_ref_files
+from segments import parse_segments, ref_for_annotated, ref_for_text, list_ref_files
 
 PLACEHOLDERS = {"", "email@gmail.com", "app-password", "PUT-YOUR-PASSWORD-HERE"}
 
@@ -36,8 +36,9 @@ def _read(p):
     return open(p, encoding="utf-8-sig", errors="replace").read()
 
 
-def student_files(exam_dir: str, sid: str):
-    """[(question, annotated_or_original_path, ref_path)] for one student."""
+def student_files(exam_dir: str, sid: str, variant: str = "annotated"):
+    """[(question, path, ref_path)] for one student. variant "annotated": Assessment/<ID>_annotated.txt (original file if
+    there is none); "student": the original student file (annotated file if the original is missing)."""
     out = []
     for q in sorted(os.listdir(exam_dir)):
         qd = os.path.join(exam_dir, q)
@@ -46,20 +47,28 @@ def student_files(exam_dir: str, sid: str):
         ann = os.path.join(qd, "Assessment", f"{sid}_annotated.txt")
         orig = next((os.path.join(qd, f) for f in sorted(os.listdir(qd))
                      if os.path.isfile(os.path.join(qd, f)) and re.match(rf"^{re.escape(sid)}(\b|_|\.)", f, re.I)), None)
-        path = ann if os.path.exists(ann) else orig
+        if variant == "student":
+            path = orig if orig else (ann if os.path.exists(ann) else None)
+        else:
+            path = ann if os.path.exists(ann) else orig
         if not path:
             continue
         ref = None
-        if os.path.exists(ann):
-            name, _ = ref_for_annotated(ann)
+        try:
+            if path.endswith("_annotated.txt"):
+                name, _ = ref_for_annotated(path)
+            else:
+                name, _ = ref_for_text(qd, _read(path))
             if name:
                 ref = next((p for k, p in list_ref_files(qd).items() if k == name.lower()), None)
+        except Exception:
+            ref = None
         out.append((q, path, ref))
     return out
 
 
-def build_body(exam_dir: str, sid: str, mode: str, ai_rows: list) -> Optional[str]:
-    files = student_files(exam_dir, sid)
+def build_body(exam_dir: str, sid: str, mode: str, ai_rows: list, variant: str = "annotated") -> Optional[str]:
+    files = student_files(exam_dir, sid, variant)
     if not files:
         return None
     lines = [f"{sid}:", ""]
@@ -78,15 +87,16 @@ def build_body(exam_dir: str, sid: str, mode: str, ai_rows: list) -> Optional[st
     else:
         lines.append("Final grades per segment")
         for q, p, _ in files:
-            if p.endswith("_annotated.txt"):
-                segs = parse_segments(_read(p))[1]
-                _, rsegs = ref_for_annotated(p)
+            if True:
+                txt = _read(p)
+                segs = parse_segments(txt)[1]
+                _, rsegs = ref_for_annotated(p) if p.endswith("_annotated.txt") else ref_for_text(os.path.dirname(p), txt)
                 if segs:
                     t = sum(float(s.grade) for s in segs)
                     mx = sum(float(s.grade) for s in rsegs) if len(rsegs) == len(segs) else None
                     lines.append(f"  {q}: {t:g}" + (f" / {mx:g}" if mx is not None else "") +
                                  f"   [{' '.join(str(s.grade) for s in segs)}]")
-    lines += ["", "***STUDENT CODES (with assessment)***", ""]
+    lines += ["", "***STUDENT CODES (annotated with assessment)***" if variant != "student" else "***STUDENT CODES (original student files)***", ""]
     for q, p, _ in files:
         lines += [f"{q}/{os.path.basename(p)}", _read(p), "", ""]
     refs = [(q, r) for q, _, r in files if r]
@@ -133,7 +143,7 @@ def _connect(cfg: dict):
 
 
 def send_all(cfg: dict, exam_dir: str, base_dir: str, subject: str, mode: str, dry_run: bool = False,
-             log: Callable[[str], None] = print, progress: Callable[[int, int], None] = lambda a, b: None,
+             variant: str = "annotated", log: Callable[[str], None] = print, progress: Callable[[int, int], None] = lambda a, b: None,
              stop=None):
     """Returns (sent[(id,email)], skipped[(id, reason)], failed[(id, error)])."""
     cfg = with_exam_smtp(cfg, exam_dir)
@@ -149,7 +159,7 @@ def send_all(cfg: dict, exam_dir: str, base_dir: str, subject: str, mode: str, d
         for i, (sid, email) in enumerate(roster, 1):
             if stop is not None and stop.is_set():
                 break
-            body = build_body(exam_dir, sid, mode, ai_rows)
+            body = build_body(exam_dir, sid, mode, ai_rows, variant)
             if body is None:
                 skipped.append((sid, "no files found"))
                 log(f"skip {sid}: no files found")

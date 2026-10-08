@@ -56,7 +56,7 @@ def send_mails(parent, exam_dir: str, mode: str, load_config, base_dir: str, bef
 
     win = tk.Toplevel(parent)
     win.title("Send Mails - " + ("AI assessment" if mode == "ai" else "Manual assessment"))
-    win.geometry("640x460")
+    win.geometry("680x500")
     top = ttk.Frame(win, padding=8)
     top.pack(fill="x")
     ttk.Label(top, text="Exam name (mail subject):").grid(row=0, column=0, sticky="w")
@@ -67,6 +67,12 @@ def send_mails(parent, exam_dir: str, mode: str, load_config, base_dir: str, bef
     what = ("AI estimates (ML and LLM scores per segment)" if mode == "ai" else "final grades from the annotated files")
     ttk.Label(top, text=f"{len(roster)} students in student_mails.txt. Each mail contains {what}, the annotated code and the "
                         "reference code.", wraplength=600, foreground="#555").grid(row=2, column=0, columnspan=2, sticky="w", pady=4)
+    var = tk.StringVar(value="Annotated Files")
+    ttk.Label(top, text="Files to send:").grid(row=3, column=0, sticky="w")
+    vcb = ttk.Combobox(top, state="readonly", width=24, textvariable=var, values=["Annotated Files", "Student Files"])
+    vcb.grid(row=3, column=1, sticky="w", padx=6)
+    tip(vcb, "Annotated Files: the annotated code with the assessment blocks (Assessment/<ID>_annotated.txt).\n"
+             "Student Files: the original student files as submitted/graded in the question folders.")
     log = tk.Text(win, state="disabled", height=14, font=("TkFixedFont", 10))
     log.pack(fill="both", expand=True, padx=8)
     bar = ttk.Progressbar(win)
@@ -125,12 +131,13 @@ def send_mails(parent, exam_dir: str, mode: str, load_config, base_dir: str, bef
             except Exception as e:
                 put(f"(could not refresh final scores: {e})")
 
-        subject_text, dry_run = subj.get().strip(), dry.get()   # read Tk variables on the main thread
+        subject_text, dry_run = subj.get().strip(), dry.get()
+        variant = "student" if var.get() == "Student Files" else "annotated"   # read Tk variables on the main thread
 
         def worker():
             try:
                 from mailer import send_all
-                res = send_all(cfg, exam_dir, base_dir, subject_text, mode, dry_run,
+                res = send_all(cfg, exam_dir, base_dir, subject_text, mode, dry_run, variant=variant,
                                log=lambda m: q.put(("log", m)), progress=lambda a, b: q.put(("prog", (a, b))), stop=stop)
                 q.put(("done", res))
             except Exception as e:
