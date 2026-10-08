@@ -1,0 +1,32 @@
+{
+  "llm_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
+  "api_key": "AQ.Ab8RN6KaABTLkLazEDNBM5Vssn2XZfz_q2W2OIn6cDkFHzlTnA",
+  "model": "gemini-3.8-flash",
+  "temperature": 0,
+  "timeout_seconds": 180,
+  "max_retries": 6,
+  "llm_workers": 2,
+  "annotation_attempts": 3,
+  "ml_models_dir": "MLModels",
+  "language": "auto",
+  "custom_feature_extractor": null,
+  "smtp_host": "smtp.gmail.com",
+  "smtp_port": 587,
+  "smtp_security": "starttls",
+  "smtp_user": "assessmentcode@gmail.com",
+  "smtp_password": "vzsy piha zbdo kxue",
+  "mail_delay_seconds": 1.5,
+  "default_ref": "RefCode",
+  "use_existing_annotations": false,
+  "apply_grades": "ml",
+  "requests_per_minute": 20,
+  "segmentation": "rules",
+  "splitter_calculator": "line",
+  "splitter_weights": {
+    "if": 1.0,
+    "while": 1.0,
+    "for": 1.0,
+    "statement": 1.0
+  },
+  "splitter_method": "smart"
+}

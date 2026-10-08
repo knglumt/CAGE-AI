@@ -1,0 +1,12 @@
+numpy
+pandas
+scipy
+scikit-learn
+joblib
+requests
+networkx
+xgboost
+openpyxl
+# strongly recommended for accurate ML scores (the models were trained on all-MiniLM-L6-v2 embeddings); pick ONE:
+# sentence-transformers
+# fastembed
