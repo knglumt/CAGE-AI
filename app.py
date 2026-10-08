@@ -28,7 +28,7 @@ SEG_MODES = {"Code splitting": "rules",
              "LLM Splitting": "llm",
              "Code splitting (LLM Supported)": "rules_llm",          # code splitting, LLM when it fails
              "LLM Splitting (Code splitting Supported)": "llm_rules"}  # LLM splitting, code splitting when it fails
-GRADE_SRC = {"ML scores": "ml", "LLM scores": "llm", "Keep the LLM annotation grades": "none"}
+GRADE_SRC = {"ML scores": "ml", "LLM scores": "llm"}
 
 
 def run_gui():
@@ -128,7 +128,7 @@ def run_gui():
     ttk.Label(grow, text="Grades written into annotated files:").pack(side="left")
     gsrc = ttk.Combobox(grow, state="readonly", width=26, values=list(GRADE_SRC))
     gsrc.set(next(k for k, v in GRADE_SRC.items() if v == "ml"))
-    tip(gsrc, "Which scores are written as @grade into newly created annotated files: ML scores, LLM scores, or none.")
+    tip(gsrc, "Which scores are written as @grade into the annotated files: ML scores or LLM scores. If that estimation is switched off for the run, the @grade values already in the annotation blocks stay unchanged.")
     gsrc.pack(side="left", padx=6)
 
     def write_now(src):
