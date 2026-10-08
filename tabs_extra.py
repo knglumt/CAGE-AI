@@ -181,28 +181,39 @@ class ModelSelectionTab(ttk.Frame):
 
 
 class SettingsTab(ttk.Frame):
-    """LLM API address, key and model - stored in appconfig.json."""
+    """LLM provider settings - stored in appconfig.json. Every provider keeps its own address, key, model and SSL options
+    (``llm_profiles``); the provider chosen in the box is the one used (its values are also written to the top-level keys)."""
+
+    FIELDS = ("llm_url", "api_key", "model", "ssl_verify", "ca_bundle")
+    DEFAULT_MODEL = {"Gemini": "gemini-3.8-flash", "OpenAI": "gpt-4o-mini", "OpenRouter": "", "Local (Ollama)": "", "Custom": ""}
 
     def __init__(self, parent, config_path: str, root: tk.Tk):
         super().__init__(parent, padding=16)
         self.path, self.root = config_path, root
         cfg = self._read()
-        self.url = tk.StringVar(value=cfg.get("llm_url") or GEMINI_URL)
-        self.key = tk.StringVar(value=cfg.get("api_key", ""))
-        self.model = tk.StringVar(value=cfg.get("model", ""))
+        self.profiles: Dict[str, dict] = {k: dict(v) for k, v in (cfg.get("llm_profiles") or {}).items() if isinstance(v, dict)}
+        url0 = cfg.get("llm_url") or PRESETS["Gemini"]
+        self.provider = cfg.get("llm_provider") or next(
+            (k for k, v in PRESETS.items() if v and v.rstrip("/") == url0.rstrip("/")), "Custom")
+        if self.provider not in PRESETS:
+            self.provider = "Custom"
+        # the top-level values are the active profile
+        self.profiles.setdefault(self.provider, {f: cfg.get(f) for f in self.FIELDS if cfg.get(f) is not None})
+
+        self.url, self.key, self.model = tk.StringVar(), tk.StringVar(), tk.StringVar()
+        self.verify, self.ca = tk.BooleanVar(value=True), tk.StringVar()
         self.temp = tk.StringVar(value=str(cfg.get("temperature", 0)))
         self.rpm = tk.StringVar(value=str(cfg.get("requests_per_minute", 20)))
         self.workers = tk.StringVar(value=str(cfg.get("llm_workers", 2)))
-        self.verify = tk.BooleanVar(value=bool(cfg.get("ssl_verify", True)))
-        self.ca = tk.StringVar(value=cfg.get("ca_bundle", ""))
 
         ttk.Label(self, text="LLM settings", font=("TkDefaultFont", 11, "bold")).grid(
             row=0, column=0, columnspan=3, sticky="w", pady=(0, 10))
-        ttk.Label(self, text="Provider preset:").grid(row=1, column=0, sticky="w", pady=3)
-        pre = ttk.Combobox(self, state="readonly", values=list(PRESETS), width=30)
-        pre.grid(row=1, column=1, sticky="w", padx=6)
-        pre.set(next((k for k, v in PRESETS.items() if v and v.rstrip("/") == self.url.get().rstrip("/")), "Custom"))
-        pre.bind("<<ComboboxSelected>>", lambda e: PRESETS[pre.get()] and self.url.set(PRESETS[pre.get()]))
+        ttk.Label(self, text="Provider:").grid(row=1, column=0, sticky="w", pady=3)
+        self.pre = ttk.Combobox(self, state="readonly", values=list(PRESETS), width=30)
+        self.pre.grid(row=1, column=1, sticky="w", padx=6)
+        tip(self.pre, "Choose the LLM provider. Each provider keeps its own address, key and model; switching the box loads "
+                      "that provider's saved values. Press Save to store the changes.")
+        self.pre.bind("<<ComboboxSelected>>", self._switch)
         ttk.Label(self, text="API address (URL):").grid(row=2, column=0, sticky="w", pady=3)
         ttk.Entry(self, textvariable=self.url, width=70).grid(row=2, column=1, columnspan=2, sticky="we", padx=6)
         ttk.Label(self, text="API key:").grid(row=3, column=0, sticky="w", pady=3)
@@ -213,27 +224,51 @@ class SettingsTab(ttk.Frame):
                         command=lambda: self.key_entry.configure(show="" if show.get() else "*")).grid(row=3, column=2, sticky="w")
         ttk.Label(self, text="Model:").grid(row=4, column=0, sticky="w", pady=3)
         ttk.Entry(self, textvariable=self.model, width=40).grid(row=4, column=1, sticky="w", padx=6)
-        adv = ttk.Frame(self)
-        adv.grid(row=5, column=0, columnspan=3, sticky="w", pady=(8, 0))
-        for lab, var in (("Temperature", self.temp), ("Requests / minute (0 = no limit)", self.rpm), ("Parallel requests", self.workers)):
-            ttk.Label(adv, text=lab + ":").pack(side="left", padx=(0, 3))
-            ttk.Entry(adv, textvariable=var, width=6).pack(side="left", padx=(0, 14))
+        ttk.Label(self, text="SSL:").grid(row=5, column=0, sticky="w", pady=3)
         ssl_row = ttk.Frame(self)
-        ssl_row.grid(row=5, column=0, columnspan=3, sticky="w", pady=(34, 0))
+        ssl_row.grid(row=5, column=1, columnspan=2, sticky="w", padx=6)
         tip(ttk.Checkbutton(ssl_row, text="Verify SSL certificate", variable=self.verify),
             "Untick if the connection fails with 'self-signed certificate in certificate chain' (company gateways/proxies).").pack(side="left")
         ttk.Label(ssl_row, text="   CA file (.pem, optional):").pack(side="left")
         ttk.Entry(ssl_row, textvariable=self.ca, width=36).pack(side="left", padx=4)
+        adv = ttk.Frame(self)
+        adv.grid(row=6, column=0, columnspan=3, sticky="w", pady=(10, 0))
+        for lab, var in (("Temperature", self.temp), ("Requests / minute (0 = no limit)", self.rpm), ("Parallel requests", self.workers)):
+            ttk.Label(adv, text=lab + ":").pack(side="left", padx=(0, 3))
+            ttk.Entry(adv, textvariable=var, width=6).pack(side="left", padx=(0, 14))
         btn = ttk.Frame(self)
-        btn.grid(row=6, column=0, columnspan=3, sticky="w", pady=14)
-        tip(ttk.Button(btn, text="Save", command=self.save), "Write these settings to appconfig.json.").pack(side="left")
+        btn.grid(row=7, column=0, columnspan=3, sticky="w", pady=14)
+        tip(ttk.Button(btn, text="Save", command=self.save), "Write these settings (for every provider) to appconfig.json; the chosen provider is used from the next run.").pack(side="left")
         tip(ttk.Button(btn, text="Test connection", command=self.test), "Send a tiny request with the values above to check the address, key and model (does not save).").pack(side="left", padx=8)
         self.status = ttk.Label(self, text="", wraplength=800, justify="left")
-        self.status.grid(row=7, column=0, columnspan=3, sticky="w")
+        self.status.grid(row=8, column=0, columnspan=3, sticky="w")
         ttk.Label(self, foreground="#666", wraplength=800, justify="left", text=(
-            f"Saved to {config_path}. The key is stored there in plain text - keep that file private. Changes apply to the "
-            "next 'Start assessment'.")).grid(row=8, column=0, columnspan=3, sticky="w", pady=(10, 0))
+            f"Saved to {config_path}. Keys are stored there in plain text - keep that file private. Changes apply to the "
+            "next 'Start assessment'.")).grid(row=9, column=0, columnspan=3, sticky="w", pady=(10, 0))
         self.columnconfigure(1, weight=1)
+        self.pre.set(self.provider)
+        self._load(self.provider)
+
+    # ---------------------------------------------------------------- profiles
+    def _stash(self):
+        self.profiles[self.provider] = {"llm_url": self.url.get().strip(), "api_key": self.key.get().strip(),
+                                        "model": self.model.get().strip(), "ssl_verify": bool(self.verify.get()),
+                                        "ca_bundle": self.ca.get().strip()}
+
+    def _load(self, name: str):
+        p = self.profiles.get(name, {})
+        self.url.set(p.get("llm_url") or PRESETS.get(name, ""))
+        self.key.set(p.get("api_key", ""))
+        self.model.set(p.get("model") if p.get("model") is not None else self.DEFAULT_MODEL.get(name, ""))
+        self.verify.set(bool(p.get("ssl_verify", True)))
+        self.ca.set(p.get("ca_bundle", ""))
+
+    def _switch(self, _e=None):
+        self._stash()
+        self.provider = self.pre.get()
+        self._load(self.provider)
+        self.status.configure(text=f"Loaded the settings of {self.provider} (press Save to make it the active provider).",
+                              foreground="#444")
 
     def _read(self) -> dict:
         try:
@@ -249,21 +284,25 @@ class SettingsTab(ttk.Frame):
             return default
 
     def values(self) -> dict:
+        """Active provider values (top-level keys of appconfig.json)."""
         return {"llm_url": self.url.get().strip(), "api_key": self.key.get().strip(), "model": self.model.get().strip(),
                 "temperature": self._num(self.temp, float, 0), "requests_per_minute": self._num(self.rpm, float, 20),
                 "llm_workers": max(1, self._num(self.workers, int, 2)),
                 "ssl_verify": bool(self.verify.get()), "ca_bundle": self.ca.get().strip()}
 
     def save(self):
+        self._stash()
         cfg = self._read()
         cfg.update(self.values())
+        cfg["llm_provider"] = self.provider
+        cfg["llm_profiles"] = self.profiles
         try:
             with open(self.path, "w", encoding="utf-8") as fh:
                 json.dump(cfg, fh, indent=2, ensure_ascii=False)
         except OSError as e:
             messagebox.showerror("Settings", f"Cannot write {self.path}: {e}")
             return
-        self.status.configure(text="Saved.", foreground="#0a8f2a")
+        self.status.configure(text=f"Saved. {self.provider} is the active provider.", foreground="#0a8f2a")
 
     def test(self):
         from llm_client import LLMClient
