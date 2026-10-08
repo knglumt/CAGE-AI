@@ -158,3 +158,7 @@ segment annotations*. The grader name defaults to the computer name and *Detect 
   RefScore of the exam into `MLModels` for exact results.
 - When a model cannot be loaded, the reason (e.g. the xgboost version) is written to the Notes column, not only to the log.
 - Custom classes pickled from the training script's `__main__` are replaced by a generic stand-in when unknown.
+
+## Company gateways (SSL errors)
+`CERTIFICATE_VERIFY_FAILED ... self-signed certificate in certificate chain` means a company proxy/gateway re-signs HTTPS traffic.
+In the LLM Settings tab untick **Verify SSL certificate**, or enter the path of your company's CA file (.pem) (`ssl_verify`, `ca_bundle` in `appconfig.json`).

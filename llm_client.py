@@ -30,6 +30,15 @@ class LLMClient:
         self.model = cfg.get("model", "")
         self.temperature = cfg.get("temperature", 0)
         self.timeout = cfg.get("timeout_seconds", 180)
+        # TLS: company gateways often re-sign traffic with their own CA ("self-signed certificate in certificate chain")
+        ca = (cfg.get("ca_bundle") or "").strip()
+        self.verify = ca if ca else bool(cfg.get("ssl_verify", True))
+        if self.verify is False:
+            try:
+                import urllib3
+                urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+            except Exception:
+                pass
         self.retries = int(cfg.get("max_retries", 6))
         rpm = float(cfg.get("requests_per_minute", 0) or 0)
         self.gap = 60.0 / rpm if rpm > 0 else 0.0     # minimum spacing between requests (all threads together)
@@ -81,7 +90,7 @@ class LLMClient:
         for attempt in range(self.retries + 1):
             try:
                 self._wait_turn()
-                r = requests.post(self.url, headers=headers, json=payload, timeout=self.timeout)
+                r = requests.post(self.url, headers=headers, json=payload, timeout=self.timeout, verify=self.verify)
                 if r.status_code in (429, 500, 502, 503, 504):
                     last = f"HTTP {r.status_code}"
                     if attempt < self.retries:
@@ -100,6 +109,10 @@ class LLMClient:
                     exc = LLMFatal if r.status_code in (400, 401, 403, 404) and "quota" not in msg.lower() else LLMError
                     raise exc(f"HTTP {r.status_code}: {msg}")
                 return r.json()["choices"][0]["message"]["content"] or ""
+            except requests.exceptions.SSLError as e:
+                raise LLMError("SSL certificate check failed (" + str(e)[-160:] + "). The server uses a certificate your computer "
+                               "does not trust (typical for company gateways). In the LLM Settings tab untick 'Verify SSL "
+                               "certificate' or give the path of your company's CA file (.pem).")
             except (requests.Timeout, requests.ConnectionError) as e:
                 last = str(e)
                 if attempt < self.retries:

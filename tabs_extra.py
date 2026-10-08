@@ -193,6 +193,8 @@ class SettingsTab(ttk.Frame):
         self.temp = tk.StringVar(value=str(cfg.get("temperature", 0)))
         self.rpm = tk.StringVar(value=str(cfg.get("requests_per_minute", 20)))
         self.workers = tk.StringVar(value=str(cfg.get("llm_workers", 2)))
+        self.verify = tk.BooleanVar(value=bool(cfg.get("ssl_verify", True)))
+        self.ca = tk.StringVar(value=cfg.get("ca_bundle", ""))
 
         ttk.Label(self, text="LLM settings", font=("TkDefaultFont", 11, "bold")).grid(
             row=0, column=0, columnspan=3, sticky="w", pady=(0, 10))
@@ -216,6 +218,12 @@ class SettingsTab(ttk.Frame):
         for lab, var in (("Temperature", self.temp), ("Requests / minute (0 = no limit)", self.rpm), ("Parallel requests", self.workers)):
             ttk.Label(adv, text=lab + ":").pack(side="left", padx=(0, 3))
             ttk.Entry(adv, textvariable=var, width=6).pack(side="left", padx=(0, 14))
+        ssl_row = ttk.Frame(self)
+        ssl_row.grid(row=5, column=0, columnspan=3, sticky="w", pady=(34, 0))
+        tip(ttk.Checkbutton(ssl_row, text="Verify SSL certificate", variable=self.verify),
+            "Untick if the connection fails with 'self-signed certificate in certificate chain' (company gateways/proxies).").pack(side="left")
+        ttk.Label(ssl_row, text="   CA file (.pem, optional):").pack(side="left")
+        ttk.Entry(ssl_row, textvariable=self.ca, width=36).pack(side="left", padx=4)
         btn = ttk.Frame(self)
         btn.grid(row=6, column=0, columnspan=3, sticky="w", pady=14)
         tip(ttk.Button(btn, text="Save", command=self.save), "Write these settings to appconfig.json.").pack(side="left")
@@ -243,7 +251,8 @@ class SettingsTab(ttk.Frame):
     def values(self) -> dict:
         return {"llm_url": self.url.get().strip(), "api_key": self.key.get().strip(), "model": self.model.get().strip(),
                 "temperature": self._num(self.temp, float, 0), "requests_per_minute": self._num(self.rpm, float, 20),
-                "llm_workers": max(1, self._num(self.workers, int, 2))}
+                "llm_workers": max(1, self._num(self.workers, int, 2)),
+                "ssl_verify": bool(self.verify.get()), "ca_bundle": self.ca.get().strip()}
 
     def save(self):
         cfg = self._read()
