@@ -136,6 +136,80 @@ class Pipeline:
             self.log(f"    annotation attempt {attempt + 1} rejected: {last}")
         raise LLMError(f"annotation failed ({last})")
 
+    def _segment(self, q: Question, sid: str, ref: RefFile, text: str) -> str:
+        """Annotate student text with /** ASSESSMENT */ blocks using the selected segmentation mode."""
+        annotated = None
+        mode = str(self.cfg.get("segmentation", "rules")).lower()
+        if annotated is None and mode in ("rules", "rules_llm"):
+            try:                                      # QuestionSplitter logic: no LLM needed
+                annotated = _split.annotate(text, ref.text, self.cfg)
+                self.log(f"  {q.name}/{sid}: segmented by code splitting")
+            except _split.SplitError as e:
+                if mode == "rules":
+                    raise RuntimeError(f"code splitting failed: {e} (choose 'Code splitting (LLM Supported)' to use the LLM when it fails)")
+                self.log(f"  {q.name}/{sid}: code splitting failed ({e}) - using the LLM")
+        if annotated is None:
+            try:
+                annotated = self.annotate(ref, text)
+            except LLMError as e:
+                if mode != "llm_rules":
+                    raise
+                self.log(f"  {q.name}/{sid}: LLM splitting failed ({str(e)[:80]}) - using code splitting")
+                try:
+                    annotated = _split.annotate(text, ref.text, self.cfg)
+                except _split.SplitError as e2:
+                    raise RuntimeError(f"LLM splitting and code splitting both failed ({e2})")
+        return annotated
+
+    def segment_originals(self, exam_dir: str) -> dict:
+        """Apply the selected segmentation to the ORIGINAL student files, updating them in place (a .bak copy of each
+        original is kept the first time). Existing blocks, grades and feedback in the file are replaced."""
+        questions = self.discover(exam_dir)
+        if not questions:
+            raise RuntimeError("No question folders with RefCode files found in the selected folder.")
+        jobs = [(q, sid, p) for q in questions for sid, p in sorted(q.students.items())]
+        res = {"done": 0, "failed": 0, "total": len(jobs)}
+        self.progress(0, len(jobs))
+        self.log(f"Student Code Segmentation: {len(jobs)} student files, mode = {self.cfg.get('segmentation', 'rules')}")
+
+        def work(job):
+            q, sid, p = job
+            if self.stop.is_set():
+                return
+            try:
+                raw = read_text(p)
+                text = strip_markers(raw)
+                ref = self.pick_ref(q, text)
+                annotated = self._segment(q, sid, ref, text)
+                if len(parse_segments(annotated)[1]) != len(ref.segments):
+                    raise RuntimeError("segment count differs from the reference")
+                bak = p + ".bak"
+                if not os.path.exists(bak):
+                    with open(bak, "w", encoding="utf-8") as fh:
+                        fh.write(raw)
+                with open(p, "w", encoding="utf-8") as fh:
+                    fh.write(annotated)
+                with self._lock:
+                    res["done"] += 1
+            except Exception as e:  # noqa: BLE001
+                with self._lock:
+                    res["failed"] += 1
+                self.log(f"  {q.name}/{sid}: NOT segmented - {type(e).__name__}: {str(e)[:120]}")
+            with self._lock:
+                self.progress(res["done"] + res["failed"], len(jobs))
+
+        workers = max(1, int(self.cfg.get("llm_workers", 2))) if str(self.cfg.get("segmentation", "rules")).lower() != "rules" else 1
+        if workers == 1:
+            for j in jobs:
+                work(j)
+        else:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(workers) as ex:
+                list(ex.map(work, jobs))
+        self.log(f"Student Code Segmentation finished: {res['done']} files updated, {res['failed']} failed "
+                 f"(originals kept as <file>.bak).")
+        return res
+
     # ------------------------------------------------------------------ per student/question
     def process_student(self, exam: str, q: Question, sid: str, path: str, do_ml: bool, do_llm: bool, force: bool,
                         use_existing: bool = False):
@@ -168,26 +242,8 @@ class Pipeline:
                 self.log(f"  {q.name}/{sid}: existing segment annotations used")
             elif n > 0:
                 self.log(f"  {q.name}/{sid}: {n} existing blocks but {ref.name} has {len(ref.segments)} segments - using the LLM")
-        mode = str(self.cfg.get("segmentation", "rules")).lower()
-        if annotated is None and mode in ("rules", "rules_llm"):
-            try:                                      # QuestionSplitter logic: no LLM needed
-                annotated = _split.annotate(text, ref.text, self.cfg)
-                self.log(f"  {q.name}/{sid}: segmented by code splitting")
-            except _split.SplitError as e:
-                if mode == "rules":
-                    raise RuntimeError(f"code splitting failed: {e} (choose 'Code splitting (LLM Supported)' to use the LLM when it fails)")
-                self.log(f"  {q.name}/{sid}: code splitting failed ({e}) - using the LLM")
         if annotated is None:
-            try:
-                annotated = self.annotate(ref, text)
-            except LLMError as e:
-                if mode != "llm_rules":
-                    raise
-                self.log(f"  {q.name}/{sid}: LLM splitting failed ({str(e)[:80]}) - using code splitting")
-                try:
-                    annotated = _split.annotate(text, ref.text, self.cfg)
-                except _split.SplitError as e2:
-                    raise RuntimeError(f"LLM splitting and code splitting both failed ({e2})")
+            annotated = self._segment(q, sid, ref, text)
         if not cached:
             with open(ann_path, "w", encoding="utf-8") as fh:
                 fh.write(annotated)

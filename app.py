@@ -97,6 +97,11 @@ def run_gui():
                 "- LLM Splitting (Code splitting Supported): LLM splitting; code splitting is used where the LLM fails.")
     seg_cb.set(next(iter(SEG_MODES)))
     seg_cb.pack(side="left", padx=6)
+    segbtn = ttk.Button(segrow, text="Student Code Segmentation")
+    tip(segbtn, "Applies the selected segmentation to the ORIGINAL student files and updates them: the /** ASSESSMENT */ blocks "
+                "are inserted at the segment boundaries (existing blocks, grades and feedback in those files are replaced). "
+                "A copy of each original is kept as <file>.bak. Nothing is scored.")
+    segbtn.pack(side="left", padx=6)
 
     mlrow = ttk.Frame(tab1, padding=(10, 2))
     mlrow.pack(fill="x")
@@ -212,8 +217,11 @@ def run_gui():
                     bar.configure(maximum=max(val[1], 1), value=val[0])
                 elif kind == "done":
                     start.configure(state="normal")
+                    segbtn.configure(state="normal")
                     stopb.configure(state="disabled")
-                    if val:
+                    if val == "seg":
+                        fb.refresh()
+                    elif val:
                         fb.refresh()
                         messagebox.showinfo("Done", f"Results saved in:\n{val}")
         except queue.Empty:
@@ -263,6 +271,41 @@ def run_gui():
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def segment_students():
+        if not os.path.isdir(folder.get()):
+            messagebox.showwarning("Exam folder", "Please select the exam folder first.")
+            return
+        try:
+            cfg = load_config()
+            cfg["default_ref"] = refcode.get().strip() or "RefCode"
+            cfg["language"] = lang_var.get()
+            cfg["segmentation"] = SEG_MODES[seg_cb.get()]
+        except Exception as e:
+            messagebox.showerror("appconfig.json", str(e))
+            return
+        if not messagebox.askyesno(
+                "Student Code Segmentation",
+                f"Segment ALL original student files with '{seg_cb.get()}' and update the files in place?\n\n"
+                "Existing assessment blocks, grades and feedback in them are replaced. A copy of each original is kept as "
+                "<file>.bak (only the first time)."):
+            return
+        stop.clear()
+        start.configure(state="disabled")
+        segbtn.configure(state="disabled")
+        stopb.configure(state="normal")
+
+        def worker():
+            try:
+                p = Pipeline(cfg, BASE_DIR, log=lambda m: q.put(("log", m)),
+                             progress=lambda a, b: q.put(("progress", (a, b))), stop=stop)
+                p.segment_originals(folder.get())
+            except Exception as e:
+                q.put(("log", f"FAILED: {type(e).__name__}: {e}"))
+            q.put(("done", "seg"))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    segbtn.configure(command=segment_students)
     start.configure(command=go)
     poll()
     root.mainloop()
