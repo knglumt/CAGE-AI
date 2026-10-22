@@ -119,7 +119,9 @@ Default = **Code splitting** (improved) (`smartsplit.py`). It places one assessm
 - split points are top-level statements only (never inside an if/for/while body); comment lines stay with the previous segment;
 - the best split is chosen by comparing the content of each student segment with the matching reference segment (statement keywords, called methods, types, operators, first statement, loops/branches/return);
 - **a segment may be empty**: when the student wrote nothing for segment 2 of 3, block 2 is placed directly in front of block 3, at the place where the code of segment 3 starts (blocks 2 and 3 are stacked); trailing empty segments are stacked before the closing brace. Empty segments get ML = 0 and LLM = 0 without an LLM call;
-- unbalanced braces, a closing brace on a code line (`return x; }`), a BOM, Windows-1254 (Turkish) files and a missing closing brace are handled.
+- unbalanced braces, a closing brace on a code line (`return x; }`), a BOM, Windows-1254 (Turkish) files and a missing closing brace are handled;
+- multi-line `/* ... */` comments are ignored when looking for split points (braces or code inside them no longer shift the segments); like one-line comments, they stay with the segment above;
+- if the student wrapped the method in a class or wrote helper methods above it, the blocks are placed inside the method that has the reference method's name (code after that method ends up in the last segment).
 Measured against the grader's own block positions in two exams: Midterm1 (Java, 92 student files): improved splitter exact for 83 files (90%), classic port 10 (11%, 29 failures); Midterm3 (C++, 105 files, never used for tuning): improved 67 (64%, 79% of the individual split points), classic 33 (31%, 22 failures). Where it differs from the grader it is usually off by one statement - graders are not consistent about declarations above the first block - so check the result in the Manual Assessment tab (segmentation mode) when it matters.
 - **Segmentation** box (AI tab) / `"segmentation"` in `appconfig.json`: `rules` = *Code splitting*, `llm` = *LLM splitting*, `rules_llm` = *Code splitting (LLM Supported)* (code splitting; the LLM only for files where it fails), `llm_rules` = *LLM Splitting (Code splitting Supported)* (LLM splitting; code splitting for files where the LLM fails). `"splitter_method": "classic"` in `appconfig.json` switches code splitting to the original QuestionSplitter logic.
 - `"splitter_calculator"` (`line`/`weighted`) applies to the classic method only.
@@ -133,7 +135,7 @@ The supplied models were saved with scikit-learn 1.6.1. Newer versions print an 
 
 ## Result files, features, XGBoost
 - Every run writes **date-stamped files** into `<Exam>/Results/`: `segment_scores_<YYYYmmdd_HHMMSS>.csv`, `Output_ML_…`, `Output_LLM_…`, `question_scores_…`, `exam_scores_…`, `final_scores_…`, `Output_Final_…`, `features_…`, `errors_….txt`. Older runs are kept; the app always reads the newest `segment_scores_*.csv`. (Excel exports were already date-stamped.)
-- `features_<date>.csv` holds the 24 feature values used for every segment, so they can be compared with your training data (`"save_features": false` turns it off).
+- `features_<date>.csv` holds the feature values the model used for every segment (25 for the supplied models; models retrained without `DDG_GED` / `AST_PyramidMatch_Similarity` need fewer - the app computes exactly the features each model lists, so new and old models can be mixed in one folder), so they can be compared with your training data (`"save_features": false` turns it off).
 - An ML model that cannot be used (for example an XGBoost file saved with a newer xgboost: `XGBoostError: input stream corrupted`) is skipped with a clear message in the log (`pip install -U xgboost` fixes the cause); the nearest working model is used instead, rescaled, and the Notes column says so.
 - Whitespace-only lines are ignored by the code splitting, so a segment can no longer be empty because of them.
 
@@ -145,6 +147,24 @@ The supplied models were saved with scikit-learn 1.6.1. Newer versions print an 
   run (also by `--cli`). Chosen segments are shown in blue.
 - **LLM Settings**: API address, API key, model (plus temperature, requests per minute and parallel requests), with provider
   presets, *Save* (writes `appconfig.json`) and *Test connection*.
+
+## ML confidence
+`segment_scores_<date>.csv` has an `ML_Confidence` column: the model's probability for the class it predicted (empty for
+models without probabilities, e.g. hard-voting ensembles). The Manual Assessment grade table shows it next to the ML score
+and colours it orange below 50% - those segments are the ones worth checking by hand first. The score itself is unchanged.
+
+## Manual Assessment: safety and shortcuts
+- Files are saved atomically (temp file + rename), keeping the file's encoding (UTF-8 / Windows-1254) and line endings. If
+  the text contains a character the original encoding cannot store, the file is saved as UTF-8 and the status line says so.
+- If a file was changed by another program after you opened it (e.g. an AI Assessment run or *Write ML scores*), *Save* asks
+  before overwriting. After an AI run an open file without unsaved changes is reloaded automatically.
+- Applied grades / feedback are one undo step (Ctrl/Cmd+Z). Enter in a grade box applies the grades; Ctrl/Cmd+S saves from a
+  grade box too; Enter on a selected feedback applies it; Alt+Left / Alt+Right = Previous / Next (Windows/Linux).
+- Next / Previous skip the RefCode files and say when the first / last student is reached.
+
+## Tests
+`python -m unittest discover -s tests -v` checks, among others, that the feature extractor still produces the exact values of
+the training-script port (the ML models depend on them).
 
 ## Manual Assessment on original and annotated files
 Segmenting (*Code Segmentation* mode) and grading (*Code Grading* mode, grade table, reusable feedbacks, ML / LLM score buttons) work on original

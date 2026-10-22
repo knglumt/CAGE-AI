@@ -1,8 +1,8 @@
 {
-  "llm_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
-  "api_key": "AQ.Ab8RN6KaABTLkLazEDNBM5Vssn2XZfz_q2W2OIn6cDkFHzlTnA",
-  "model": "gemini-3.8-flash",
-  "temperature": 0,
+  "llm_url": "https://ai-gateway.stm.com.tr/v1",
+  "api_key": "stm_ak_dZwPy8P9A54GMc4w-f67JP07SaxiFdR-",
+  "model": "stm-aksakal",
+  "temperature": 0.0,
   "timeout_seconds": 180,
   "max_retries": 6,
   "llm_workers": 2,
@@ -19,7 +19,7 @@
   "default_ref": "RefCode",
   "use_existing_annotations": false,
   "apply_grades": "ml",
-  "requests_per_minute": 20,
+  "requests_per_minute": 20.0,
   "segmentation": "rules",
   "splitter_calculator": "line",
   "splitter_weights": {
@@ -28,5 +28,38 @@
     "for": 1.0,
     "statement": 1.0
   },
-  "splitter_method": "smart"
+  "splitter_method": "smart",
+  "ssl_verify": false,
+  "ca_bundle": "",
+  "llm_provider": "Custom",
+  "llm_profiles": {
+    "Gemini": {
+      "llm_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
+      "api_key": "AQ.Ab8RN6KaABTLkLazEDNBM5Vssn2XZfz_q2W2OIn6cDkFHzlTnA",
+      "model": "gemini-3.8-flash",
+      "ssl_verify": true,
+      "ca_bundle": ""
+    },
+    "Local (Ollama)": {
+      "llm_url": "http://localhost:11434/v1",
+      "api_key": "",
+      "model": "",
+      "ssl_verify": true,
+      "ca_bundle": ""
+    },
+    "OpenRouter": {
+      "llm_url": "https://openrouter.ai/api/v1",
+      "api_key": "",
+      "model": "",
+      "ssl_verify": true,
+      "ca_bundle": ""
+    },
+    "Custom": {
+      "llm_url": "https://ai-gateway.stm.com.tr/v1",
+      "api_key": "stm_ak_dZwPy8P9A54GMc4w-f67JP07SaxiFdR-",
+      "model": "stm-aksakal",
+      "ssl_verify": false,
+      "ca_bundle": ""
+    }
+  }
 }

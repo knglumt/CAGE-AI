@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+import json
 import os
 import re
 import threading
@@ -17,7 +18,7 @@ import splitter as _split
 from llm_client import LLMClient, LLMError, LLMFatal, parse_score
 from ml_scorer import MLScorer
 from proglang import detect_language
-from segments import (read_text, Segment, clean_code, reset_markers, set_grade, choose_ref_key, get_ref_tag, parse_segments, squash, strip_fences,
+from segments import (atomic_write, read_text, Segment, clean_code, reset_markers, set_grade, choose_ref_key, get_ref_tag, parse_segments, squash, strip_fences,
                       strip_markers, student_id_from_file)
 
 STUDENT_RE = re.compile(r"^S\d+.*\.(txt|java|cpp|cc|h)$", re.I)
@@ -185,10 +186,8 @@ class Pipeline:
                     raise RuntimeError("segment count differs from the reference")
                 bak = p + ".bak"
                 if not os.path.exists(bak):
-                    with open(bak, "w", encoding="utf-8") as fh:
-                        fh.write(raw)
-                with open(p, "w", encoding="utf-8") as fh:
-                    fh.write(annotated)
+                    atomic_write(bak, raw)
+                atomic_write(p, annotated)
                 with self._lock:
                     res["done"] += 1
             except Exception as e:  # noqa: BLE001
@@ -203,7 +202,6 @@ class Pipeline:
             for j in jobs:
                 work(j)
         else:
-            from concurrent.futures import ThreadPoolExecutor
             with ThreadPoolExecutor(workers) as ex:
                 list(ex.map(work, jobs))
         self.log(f"Student Code Segmentation finished: {res['done']} files updated, {res['failed']} failed "
@@ -229,7 +227,7 @@ class Pipeline:
         annotated = None
         cached = False
         if os.path.exists(ann_path) and not force:
-            cand = open(ann_path, encoding="utf-8").read()
+            cand = read_text(ann_path)
             if len(parse_segments(cand)[1]) == len(ref.segments) and squash(strip_markers(cand)) == squash(strip_markers(text)):
                 annotated = cand
                 cached = True
@@ -237,16 +235,14 @@ class Pipeline:
             n = len(parse_segments(raw)[1])
             if n == len(ref.segments):
                 annotated = reset_markers(raw)        # keep the segment definitions, drop their old scores
-                with open(ann_path, "w", encoding="utf-8") as fh:
-                    fh.write(annotated)
+                atomic_write(ann_path, annotated)
                 self.log(f"  {q.name}/{sid}: existing segment annotations used")
             elif n > 0:
                 self.log(f"  {q.name}/{sid}: {n} existing blocks but {ref.name} has {len(ref.segments)} segments - using the LLM")
         if annotated is None:
             annotated = self._segment(q, sid, ref, text)
         if not cached:
-            with open(ann_path, "w", encoding="utf-8") as fh:
-                fh.write(annotated)
+            atomic_write(ann_path, annotated)
         _, ssegs = parse_segments(annotated)
         for ss in ssegs:
             ss.code = clean_code(ss.code)
@@ -267,7 +263,7 @@ class Pipeline:
             if self.stop.is_set():
                 raise Stopped()
             row = {"Exam_Name": exam, "Student_ID": sid, "Question_ID": q.name, "Segment_ID": rs.index,
-                   "Ref_File": ref.name, "Ref_Score": rs.grade, "ML_Score": "", "LLM_Score": "",
+                   "Ref_File": ref.name, "Ref_Score": rs.grade, "ML_Score": "", "ML_Confidence": "", "LLM_Score": "",
                    "Annotated_Grade": ss.grade, "Notes": ""}
             notes = []
             if do_ml:
@@ -275,6 +271,9 @@ class Pipeline:
                     mf = self.model_overrides.get(f"{q.name}/{rs.index}")
                     v, n = self.ml.predict(ss.code, rs.code, int(rs.grade), lang, mf)
                     row["ML_Score"] = "" if v is None else v
+                    conf = getattr(self.ml.tl, "confidence", None)
+                    if v is not None and conf is not None:
+                        row["ML_Confidence"] = round(conf, 3)
                     fts = getattr(self.ml.tl, "features", None)
                     if fts:
                         with self._lock:
@@ -308,16 +307,18 @@ class Pipeline:
         elif new_grades:                              # option: ML / LLM scores become the grades of the annotated file
             for idx, v in new_grades.items():
                 annotated = set_grade(annotated, idx, v)
-            with open(ann_path, "w", encoding="utf-8") as fh:
-                fh.write(annotated)
+            atomic_write(ann_path, annotated)
 
     def llm_estimate(self, adir: str, sid: str, ref: RefFile, rs: Segment, ss: Segment, force: bool):
         cache = os.path.join(adir, f"segment_{rs.index}", f"{sid}.llm.json")
         if os.path.exists(cache) and not force:
-            import json
-            d = json.load(open(cache))
-            if d.get("ref_file") == ref.name:
-                return d["score"], d.get("feedback", "")
+            try:
+                with open(cache, encoding="utf-8") as fh:
+                    d = json.load(fh)
+                if d.get("ref_file") == ref.name:
+                    return d["score"], d.get("feedback", "")
+            except (OSError, ValueError, KeyError):
+                pass                                  # unreadable cache (e.g. interrupted write): ask the LLM again
         if not ss.code.strip():
             score, fb = 0, "empty segment"
         else:
@@ -325,8 +326,7 @@ class Pipeline:
                 ref_code=ref.text, index=rs.index, n=len(ref.segments), max_score=rs.grade,
                 ref_feedback=rs.feedback or "-", ref_segment=rs.code, student_segment=ss.code)
             score, fb = parse_score(self.llm.chat(prompts.ESTIMATE_SYSTEM, user), rs.grade)
-        import json
-        json.dump({"score": score, "feedback": fb, "ref_file": ref.name}, open(cache, "w"))
+        atomic_write(cache, json.dumps({"score": score, "feedback": fb, "ref_file": ref.name}))
         return score, fb
 
     # ------------------------------------------------------------------ run
@@ -420,13 +420,12 @@ class Pipeline:
             ap = os.path.join(exam_dir, qn, "Assessment", f"{sid}_annotated.txt")
             if not os.path.exists(ap):
                 continue
-            t = open(ap, encoding="utf-8").read()
+            t = read_text(ap)
             n = len(parse_segments(t)[1])
             for idx, v in grades.items():
                 if idx <= n:
                     t = set_grade(t, idx, v)
-            with open(ap, "w", encoding="utf-8") as fh:
-                fh.write(t)
+            atomic_write(ap, t)
             files += 1
         try:
             self.export_final(exam_dir)
@@ -456,7 +455,7 @@ class Pipeline:
                 if not os.path.exists(ap):
                     continue
                 ref = self.pick_ref(q, read_text(p))
-                _, segs = parse_segments(open(ap, encoding="utf-8", errors="replace").read())
+                _, segs = parse_segments(read_text(ap))
                 if len(segs) != len(ref.segments):
                     self.log(f"  skipped {q.name}/{sid}: {len(segs)} markers, expected {len(ref.segments)}")
                     continue
@@ -482,7 +481,7 @@ class Pipeline:
         os.makedirs(out, exist_ok=True)
         rows = sorted(self.rows, key=lambda r: (natural_key(r["Question_ID"]), r["Student_ID"], r["Segment_ID"]))
         cols = ["Exam_Name", "Student_ID", "Question_ID", "Segment_ID", "Ref_File", "Ref_Score",
-                "ML_Score", "LLM_Score", "Annotated_Grade", "Language", "Notes"]
+                "ML_Score", "ML_Confidence", "LLM_Score", "Annotated_Grade", "Language", "Notes"]
         ts = self.ts
         self._csv(_res.path(out, "segment_scores", ts), cols, rows)
 
@@ -521,7 +520,8 @@ class Pipeline:
             fr = sorted(self.feat_rows, key=lambda r: (natural_key(r["Question_ID"]), r["Student_ID"], r["Segment_ID"]))
             self._csv(_res.path(out, "features", ts), names, fr)
         if self.errors:
-            open(_res.path(out, "errors", ts, "txt"), "w", encoding="utf-8").write("\n".join(self.errors))
+            with open(_res.path(out, "errors", ts, "txt"), "w", encoding="utf-8") as fh:
+                fh.write("\n".join(self.errors))
         mlv = [r["ML_Score"] for r in rows if r["ML_Score"] != ""]
         if len(mlv) >= 5 and sum(1 for v in mlv if v == 0) >= 0.7 * len(mlv):
             self.log(f"WARNING: {sum(1 for v in mlv if v == 0)} of {len(mlv)} ML scores are 0. The models were trained on the "

@@ -27,7 +27,7 @@ import hashlib
 import math
 import re
 import threading
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from typing import Dict, Iterable, List, Optional, Tuple
 
 import numpy as np
@@ -721,7 +721,7 @@ KERNEL_SEED = 42
 
 _GK_FACTORY = {
     "VertexHistogram": lambda: _VH(),
-    "WeisfeilerLehman": lambda: _WL(n_iter=3, base_graph_kernel=_VH()),
+    "WeisfeilerLehman": lambda: _WL(n_iter=3, base_graph_kernel=_VH),   # the class, as in training (an instance is rejected)
     "WeisfeilerLehmanOA": lambda: _WLOA(n_iter=3),
     "NeighborhoodHash": lambda: _NH(random_state=KERNEL_SEED),
     "Propagation": lambda: _PR(random_state=KERNEL_SEED),
@@ -765,7 +765,30 @@ _ST_TRIED = False
 _ST_KIND = "approximate"
 _ST_LOCK = threading.Lock()
 EMBED_DIM = 384
-_EMB_CACHE: Dict[str, np.ndarray] = {}
+
+
+class _LRU:
+    """Thread-safe bounded cache that evicts the least recently used entry (instead of clearing everything)."""
+
+    def __init__(self, size: int):
+        self.size, self._d, self._lock = size, OrderedDict(), threading.Lock()
+
+    def get(self, key):
+        with self._lock:
+            v = self._d.get(key)
+            if v is not None:
+                self._d.move_to_end(key)
+            return v
+
+    def put(self, key, value):
+        with self._lock:
+            self._d[key] = value
+            self._d.move_to_end(key)
+            while len(self._d) > self.size:
+                self._d.popitem(last=False)
+
+
+_EMB_CACHE = _LRU(8000)
 
 
 def have_minilm() -> bool:
@@ -829,9 +852,7 @@ def embed_text(text: str) -> List[float]:
                     hit = np.asarray(m.encode(text), dtype=float)
         else:
             hit = _hash_embed(text)
-        if len(_EMB_CACHE) > 4000:
-            _EMB_CACHE.clear()
-        _EMB_CACHE[key] = hit
+        _EMB_CACHE.put(key, hit)
     return hit.tolist()
 
 
@@ -899,20 +920,15 @@ class Side:
         return self._emb[g]
 
 
-_SIDE_CACHE: Dict[Tuple[str, str], Side] = {}
-_SIDE_LOCK = threading.Lock()
+_SIDE_CACHE = _LRU(2000)
 
 
 def side_for(code: str, lang: str) -> Side:
     key = (lang, hashlib.md5(code.encode("utf-8", "replace")).hexdigest())
-    with _SIDE_LOCK:
-        s = _SIDE_CACHE.get(key)
+    s = _SIDE_CACHE.get(key)
     if s is None:
         s = Side(code, lang)
-        with _SIDE_LOCK:
-            if len(_SIDE_CACHE) > 600:
-                _SIDE_CACHE.clear()
-            _SIDE_CACHE[key] = s
+        _SIDE_CACHE.put(key, s)
     return s
 
 

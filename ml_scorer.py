@@ -27,7 +27,23 @@ DEFAULT_FEATURES = [
     'AST_NeighborhoodHash_Similarity', 'DDG_NeighborhoodHash_Similarity',
     'DDG_Embedding_Euclidean_Distance', 'CFG_GED', 'CFG_ShortestPath_Similarity',
     'CFG_PyramidMatch_Similarity', 'F_DDG_Var_Count', 'AST_Propagation_Similarity',
-    'CFG_WeisfeilerLehmanOA_Similarity', 'AST_GED']
+    'CFG_WeisfeilerLehmanOA_Similarity', 'AST_GED', 'DDG_GED']
+
+# Random in the training notebook too (see README); retrained models may leave them out.
+RETIRED_FEATURES = ('DDG_GED', 'AST_PyramidMatch_Similarity')
+
+
+def default_features(n_inputs: Optional[int]) -> List[str]:
+    """Feature list for a model saved WITHOUT feature names, chosen by its number of inputs: all 25, or without both
+    retired features (training order kept). 24 is refused: it is not known which one of the two was left out."""
+    if n_inputs is None or n_inputs == len(DEFAULT_FEATURES):
+        return list(DEFAULT_FEATURES)
+    reduced = [f for f in DEFAULT_FEATURES if f not in RETIRED_FEATURES]
+    if n_inputs == len(reduced):
+        return reduced
+    raise ValueError(f"the model expects {n_inputs} features but was saved without their names, so it is unknown which "
+                     "features they are; save the feature list with it (bundle key 'features', or train it on a "
+                     "pandas DataFrame)")
 
 
 def _register_xgb_wrapper():
@@ -228,14 +244,34 @@ class MLScorer:
                     b = {"model": b}
                 m = b["model"]
                 self._patch_sklearn_compat(m)
-                b.setdefault("features", list(getattr(m, "feature_names_in_", DEFAULT_FEATURES)))
+                b["features"] = self._feature_list(b, m, model_score)
                 self._bundles[model_score] = b
             return self._bundles[model_score]
+
+    def _feature_list(self, b: dict, m, model_score) -> List[str]:
+        """Features (and their order) the model was trained on: the model's own feature names win over the bundle's
+        'features' list (they can disagree when a bundle was saved with a stale list), then the bundle list, then the
+        built-in list matching the model's number of inputs."""
+        own = getattr(m, "feature_names_in_", None)
+        listed = b.get("features")
+        n_in = getattr(m, "n_features_in_", None)
+        name = os.path.basename(self._path(model_score))
+        if own is not None:
+            own = [str(f) for f in own]
+            if listed and list(listed) != own:
+                self.log(f"NOTE: {name}: its 'features' list differs from the features the model was trained on; "
+                         f"the model's own {len(own)} features are used.")
+            return own
+        if listed:
+            if n_in is not None and len(listed) != n_in:
+                raise ValueError(f"{name}: the bundle lists {len(listed)} features but the model expects {n_in}")
+            return list(listed)
+        return default_features(n_in)
 
     # -------------------------------------------------------------- prediction
     def predict(self, student_code: str, ref_code: str, ref_score: int, language: Optional[str] = None,
                 model_file: Optional[str] = None) -> Tuple[Optional[float], str]:
-        self.tl.features, self.tl.model = None, None
+        self.tl.features, self.tl.model, self.tl.confidence = None, None, None
         if not student_code.strip():
             return 0, "empty student segment"
         skipped = []
@@ -276,16 +312,22 @@ class MLScorer:
         X = pd.DataFrame([[f.get(n, 0.0) for n in names]], columns=names).fillna(0.0)
         raw = float(b["model"].predict(X)[0])
         base0 = self._score_of(ms)
-        if base0 != ref_score and base0 > 0 and hasattr(b["model"], "predict_proba"):
+        pr = None
+        try:                      # hard-voting ensembles have no predict_proba
+            pr = np.asarray(b["model"].predict_proba(X)[0], dtype=float)
+        except Exception:
+            pass
+        conf = float(pr.max() / pr.sum()) if pr is not None and pr.sum() > 0 else None
+        if base0 != ref_score and base0 > 0 and pr is not None:
             # model of another RefScore: the expected class value is smoother than the arg-max after rescaling
             # (arg-max of a 1-point model scaled to 0..14 or 14-point model scaled to 0..1 collapses to 0)
             try:
-                pr = np.asarray(b["model"].predict_proba(X)[0], dtype=float)
                 cl = np.asarray(getattr(b["model"], "classes_", range(len(pr))), dtype=float)
                 if len(pr) == len(cl) and pr.sum() > 0:
                     raw = float((pr * cl).sum() / pr.sum())
             except Exception:
                 pass
+        self.tl.confidence = conf
         self.tl.features, self.tl.model = {n: f.get(n, 0.0) for n in names}, (os.path.basename(ms) if isinstance(ms, str) else ms)
         pred = raw
         base = self._score_of(ms)

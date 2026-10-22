@@ -14,30 +14,53 @@ plus a grade table (max / final / ML / LLM) and "Update final scores" specific t
 """
 from __future__ import annotations
 
+import bisect
 import csv
 import os
 import platform
 import re
+import shutil
 import subprocess
 import sys
 import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import messagebox, ttk
 
-from segments import (GRADE_RE, MARKER_RE, get_ref_tag, in_control_body, control_body_ranges, markers_in_control_bodies,
-                      parse_segments, ref_for_annotated, ref_for_text, list_ref_files, student_id_from_file, set_grade,
-                      valid_grade_lines, violation_header)
+from segments import (GRADE_RE, MARKER_RE, atomic_write, get_ref_tag, in_control_body, markers_in_control_bodies,
+                      parse_segments, read_text, ref_for_annotated, ref_for_text, list_ref_files, student_id_from_file,
+                      set_grade, valid_grade_lines, violation_header)
 from tooltip import tip
 
 TEXT_EXT = {".txt", ".java", ".c", ".cpp", ".cc", ".h", ".hpp", ".py", ".csv", ".json", ".md", ".bak", ".log"}
 CODE_EXT = {".txt", ".java", ".c", ".cpp", ".cc", ".h", ".hpp", ".py"}
 MAX_BYTES = 3_000_000
-ENCODINGS = ["utf-8-sig", "utf-8", "cp1254", "latin-1"]
+ENCODINGS = ["utf-8", "cp1254", "latin-1"]
 MONO = "Menlo" if sys.platform == "darwin" else ("Consolas" if sys.platform == "win32" else "DejaVu Sans Mono")
+DECORATE_DELAY_MS = 150
+LOW_CONFIDENCE = 0.5
+STUDENT_FILE_RE = re.compile(r"^S\d+", re.I)
 
 
 def natural(s):
     return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", s)]
+
+
+def line_starts(content: str):
+    return [0] + [m.end() for m in re.finditer("\n", content)]
+
+
+def tk_index(off: int, starts) -> str:
+    """Tk 'line.col' index of a character offset (cheaper than '1.0+Nc', which Tk resolves by counting from the top)."""
+    ln = bisect.bisect_right(starts, off) - 1
+    return f"{ln + 1}.{off - starts[ln]}"
+
+
+def file_sig(path):
+    try:
+        st = os.stat(path)
+        return st.st_mtime_ns, st.st_size
+    except OSError:
+        return None
 
 
 class FileBrowser(ttk.Frame):
@@ -47,15 +70,26 @@ class FileBrowser(ttk.Frame):
         self.on_excel, self.on_mail = on_excel, on_mail
         self.path = None
         self.enc = "utf-8"
+        self.crlf = False
         self.dirty = False
         self.seg_idx = 0
         self._bad_markers = 0
         self._scores = None
-        self._pool_cache = {}
+        self._pool_cache = {}         # path -> (signature, (ref tag, segments))
+        self._sib_cache = {}          # question dir -> (dir signatures, [files])
+        self._kind_cache = None       # (path, kind)
+        self._ref_cache = {}          # (path, tag) -> (ref name, segments)
+        self._disk_sig = None         # file signature when the open file was loaded / saved
+        self._fb_map = {}             # feedback-tree iid -> (grade, feedback)
+        self._pool_cur = {}
+        self._nlines = -1
+        self._deco_job = None
+        self._refresh_job = None
         self._tip = None
         self._tip_job = None
         self.reuse_count = 0
         self.grade_vars = []
+        self.grade_entries = []
         self.total_max = 0
         self.font = tkfont.Font(family=MONO, size=12)
         self.mode = tk.StringVar(value="grade")
@@ -63,7 +97,7 @@ class FileBrowser(ttk.Frame):
         self.user = tk.StringVar(value=self._last_user() or platform.node().split('.')[0])
         self.refcode = refcode_var if refcode_var is not None else tk.StringVar(value="RefCode")
         self._build()
-        self.folder_var.trace_add("write", lambda *a: self.refresh())
+        self.folder_var.trace_add("write", lambda *a: self._schedule_refresh())
         self.mode.trace_add("write", lambda *a: self._apply_mode())
         self.refcode.trace_add("write", lambda *a: self._on_refcode())
         self._load_stats()
@@ -101,10 +135,11 @@ class FileBrowser(ttk.Frame):
 
         tb = ttk.Frame(right)
         tb.pack(fill="x", padx=4, pady=(4, 0))
+        keys = ("", "") if sys.platform == "darwin" else (" (Alt+Left)", " (Alt+Right)")
         tip(ttk.Button(tb, text="<< Previous", command=lambda: self.step(-1)),
-            "Save and open the previous student file in this folder.").pack(side="left")
+            f"Save and open the previous student file in this folder{keys[0]}.").pack(side="left")
         tip(ttk.Button(tb, text="Next >>", command=lambda: self.step(1)),
-            "Save and open the next student file in this folder.").pack(side="left", padx=2)
+            f"Save and open the next student file in this folder{keys[1]}.").pack(side="left", padx=2)
         tip(ttk.Button(tb, text="Check Segments", command=self.audit),
             "List the annotated files with a wrong number of segments or missing / invalid grades.").pack(side="left", padx=(8, 2))
         tip(ttk.Button(tb, text="Save", command=self.save),
@@ -151,15 +186,15 @@ class FileBrowser(ttk.Frame):
         self.text.pack(side="left", fill="both", expand=True)
         for ev in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
             self.lnum.bind(ev, self._wheel_from_lnum)
+        self.bold_font = tkfont.Font(family=MONO, size=12, weight="bold")
         self.text.tag_configure("marker", background="#fff3b0")
-        self.text.tag_configure("grade", background="#ffd27f", font=(MONO, 12, "bold"))
+        self.text.tag_configure("grade", background="#ffd27f", font=self.bold_font)
         self.text.tag_configure("warn", foreground="#b00020")
         self.text.bind("<<Modified>>", self._on_modified)
         self.text.bind("<Double-Button-1>", self._on_double)
         self.text.bind("<ButtonRelease-1>", self._on_click)
-        mod = "Command" if sys.platform == "darwin" else "Control"
-        self.text.bind(f"<{mod}-s>", lambda e: (self.save(), "break")[1])
-        self.text.bind(f"<{mod}-z>", lambda e: (self._undo(), "break")[1])
+        self.text.bind("<KeyRelease>", self._on_key_move)
+        self._bind_keys(self.text)
 
         fb = ttk.Frame(body)
         body.add(fb, weight=1)
@@ -173,9 +208,11 @@ class FileBrowser(ttk.Frame):
         fsb.pack(side="right", fill="y")
         self.fb_tree.pack(fill="both", expand=True)
         self.fb_tree.bind("<Double-Button-1>", self._on_fb_double)
+        self.fb_tree.bind("<Return>", self._on_fb_return)
         self.fb_tree.bind("<<TreeviewSelect>>", self._on_fb_select)
         self.fb_tree.bind("<Leave>", lambda e: self._hide_tip())
-        ttk.Label(fb, text="Double-click a feedback to apply it\nto the current segment.", foreground="#666").pack(anchor="w", padx=4)
+        ttk.Label(fb, text="Double-click a feedback (or select it\nand press Enter) to apply it\nto the current segment.",
+                  foreground="#666").pack(anchor="w", padx=4)
 
         bottom = ttk.Frame(right)
         bottom.pack(fill="x", padx=6, pady=(2, 2))
@@ -206,16 +243,27 @@ class FileBrowser(ttk.Frame):
         self.status.pack(fill="x", padx=6, pady=(0, 2))
         self._apply_mode()
 
+    def _bind_keys(self, w):
+        mod = "Command" if sys.platform == "darwin" else "Control"
+        w.bind(f"<{mod}-s>", lambda e: (self.save(), "break")[1])
+        if sys.platform != "darwin":         # Option+Left/Right is word movement on macOS
+            w.bind("<Alt-Right>", lambda e: (self.step(1), "break")[1])
+            w.bind("<Alt-Left>", lambda e: (self.step(-1), "break")[1])
+        if w is self.text:
+            w.bind(f"<{mod}-z>", lambda e: (self._undo(), "break")[1])
+
     def _on_refcode(self):
         import segments
         segments.DEFAULT_REF = self.refcode.get().strip() or "RefCode"
+        self._ref_cache.clear()
         if self.path:
-            self._update_status_labels()
-            self._build_feedback_tree()
+            self._refresh_all()
 
     # ================================================================= small helpers
     def _set_font(self):
         self.font.configure(size=self.size.get())
+        self.bold_font.configure(size=self.size.get())
+        self._nlines = -1
         self._linenumbers()
 
     def _yview(self, *a):
@@ -232,22 +280,22 @@ class FileBrowser(ttk.Frame):
         return "break"
 
     def _edit(self, fn):
-        """Run a programmatic text change even when the widget is read-only."""
+        """Run a programmatic text change even when the widget is read-only, as ONE undo step (Tk would otherwise
+        record a delete+insert as two steps, and Ctrl+Z would leave a block half removed)."""
         st = str(self.text.cget("state"))
-        self.text.configure(state="normal")
+        self.text.configure(state="normal", autoseparators=False)
+        self.text.edit_separator()
         try:
             return fn()
         finally:
-            self.text.configure(state=st)
+            self.text.edit_separator()
+            self.text.configure(state=st, autoseparators=True)
 
     def _content(self):
         return self.text.get("1.0", "end-1c")
 
     def _offset(self, idx):
         return len(self.text.get("1.0", idx))
-
-    def _at(self, off):
-        return f"1.0+{off}c"
 
     def _apply_mode(self):
         self.text.configure(state="normal" if self.mode.get() == "grade" else "disabled")
@@ -259,17 +307,28 @@ class FileBrowser(ttk.Frame):
         """'annotated' (Assessment/<ID>_annotated.txt), 'student' (an original S#####.txt next to RefCode files) or None."""
         if not self.path:
             return None
+        if self._kind_cache and self._kind_cache[0] == self.path:
+            return self._kind_cache[1]
         base = os.path.basename(self.path)
-        if base.endswith("_annotated.txt"):
-            return "annotated"
         d = os.path.dirname(self.path)
-        if (os.path.splitext(base)[1].lower() in CODE_EXT and re.match(r"^S\d+", base, re.I)
-                and os.path.basename(d).lower() != "assessment" and list_ref_files(d)):
-            return "student"
-        return None
+        k = None
+        if base.endswith("_annotated.txt"):
+            k = "annotated"
+        elif (os.path.splitext(base)[1].lower() in CODE_EXT and STUDENT_FILE_RE.match(base)
+              and os.path.basename(d).lower() != "assessment"):
+            try:
+                if list_ref_files(d):
+                    k = "student"
+            except OSError:
+                pass
+        self._kind_cache = (self.path, k)
+        return k
 
     def _is_annotated(self):
         return self._kind() == "annotated"
+
+    def _qdir(self):
+        return os.path.dirname(os.path.dirname(self.path)) if self._is_annotated() else os.path.dirname(self.path)
 
     def _ctx(self):
         """(student id, question folder name) of the open student / annotated file."""
@@ -278,18 +337,29 @@ class FileBrowser(ttk.Frame):
             return base[: -len("_annotated.txt")], os.path.basename(os.path.dirname(os.path.dirname(self.path)))
         return student_id_from_file(base), os.path.basename(os.path.dirname(self.path))
 
-    def _ref_segments(self):
-        """(ref name, [reference Segment]) for the open file, or (None, [])."""
+    def _ref_segments(self, content=None):
+        """(ref name, [reference Segment]) for the open file, or (None, []). Cached until the file / folder is reloaded."""
         k = self._kind()
-        if k == "annotated":
-            return ref_for_annotated(self.path)
+        if not k:
+            return None, []
+        tag = None
         if k == "student":
-            return ref_for_text(os.path.dirname(self.path), self._content())
-        return None, []
+            tag = get_ref_tag(self._content() if content is None else content)
+        key = (self.path, tag)
+        hit = self._ref_cache.get(key)
+        if hit is None:
+            try:
+                hit = ref_for_annotated(self.path) if k == "annotated" else ref_for_text(os.path.dirname(self.path),
+                                                                                         content or self._content())
+            except OSError:
+                hit = (None, [])
+            self._ref_cache[key] = hit
+        return hit
 
     def _last_user(self):
         try:
-            return open(os.path.join(self.stats_dir, "last_user.txt"), encoding="utf-8").read().strip()
+            with open(os.path.join(self.stats_dir, "last_user.txt"), encoding="utf-8") as fh:
+                return fh.read().strip()
         except OSError:
             return ""
 
@@ -301,22 +371,23 @@ class FileBrowser(ttk.Frame):
     def _load_stats(self):
         self.reuse_count = 0
         try:
-            for line in open(self._stats_file(), encoding="utf-8"):
-                if line.startswith("reusedFeedbacks="):
-                    self.reuse_count = int(line.split("=")[1])
+            with open(self._stats_file(), encoding="utf-8") as fh:
+                for line in fh:
+                    if line.startswith("reusedFeedbacks="):
+                        self.reuse_count = int(line.split("=")[1])
         except (OSError, ValueError):
             pass
         self.reuse_lbl.configure(text=f"REUSED FEEDBACKS: {self.reuse_count}")
         try:
             os.makedirs(self.stats_dir, exist_ok=True)
-            open(os.path.join(self.stats_dir, "last_user.txt"), "w", encoding="utf-8").write(self.user.get().strip())
+            atomic_write(os.path.join(self.stats_dir, "last_user.txt"), self.user.get().strip())
         except OSError:
             pass
 
     def _save_stats(self):
         try:
             os.makedirs(self.stats_dir, exist_ok=True)
-            open(self._stats_file(), "w", encoding="utf-8").write(f"reusedFeedbacks={self.reuse_count}")
+            atomic_write(self._stats_file(), f"reusedFeedbacks={self.reuse_count}")
         except OSError:
             pass
         self.reuse_lbl.configure(text=f"REUSED FEEDBACKS: {self.reuse_count}")
@@ -326,10 +397,22 @@ class FileBrowser(ttk.Frame):
         d = self.folder_var.get()
         return d if os.path.isdir(d) else None
 
+    def _schedule_refresh(self):
+        """Typing a folder path fires on every key; rebuild the tree once typing pauses."""
+        if self._refresh_job:
+            self.after_cancel(self._refresh_job)
+        self._refresh_job = self.after(300, self.refresh)
+
     def refresh(self):
+        if self._refresh_job:
+            self.after_cancel(self._refresh_job)
+            self._refresh_job = None
         self.tree.delete(*self.tree.get_children())
         self._scores = None
         self._pool_cache.clear()
+        self._sib_cache.clear()
+        self._ref_cache.clear()
+        self._kind_cache = None
         root = self.root_dir()
         if not root:
             return
@@ -338,30 +421,50 @@ class FileBrowser(ttk.Frame):
             self._populate_filtered(root, q)
         else:
             self._populate("", root)
+        if self.path:
+            disk = file_sig(self.path)
+            if not self.dirty and disk is not None and self._disk_sig is not None and disk != self._disk_sig:
+                self.load(self.path)          # rewritten on disk (e.g. by an AI run) and nothing unsaved to lose
+                self.status.configure(text="The open file was changed on disk and has been reloaded.")
+            else:
+                self._build_grades()
+                self._build_feedback_tree()
+            self._reveal_in_tree(self.path)
 
     def _entries(self, d):
         try:
             names = [n for n in os.listdir(d) if not n.startswith((".", "_", "~"))]
         except OSError:
             return []
-        dirs = sorted([n for n in names if os.path.isdir(os.path.join(d, n))], key=natural)
-        files = sorted([n for n in names if os.path.isfile(os.path.join(d, n))
-                        and os.path.splitext(n)[1].lower() in TEXT_EXT], key=natural)
-        return [(n, True) for n in dirs] + [(n, False) for n in files]
+        dirs, files = [], []
+        for n in names:
+            p = os.path.join(d, n)
+            if os.path.isdir(p):
+                dirs.append(n)
+            elif os.path.splitext(n)[1].lower() in TEXT_EXT:
+                files.append(n)
+        return [(n, True) for n in sorted(dirs, key=natural)] + [(n, False) for n in sorted(files, key=natural)]
 
     def _populate(self, parent, d):
         for n, isdir in self._entries(d):
             p = os.path.join(d, n)
+            if self.tree.exists(p):
+                continue
             iid = self.tree.insert(parent, "end", iid=p, text=("[ ] " if isdir else "") + n)
             if isdir:
                 self.tree.insert(iid, "end", iid=p + "<dummy>", text="")
 
-    def _on_open_node(self, _):
-        iid = self.tree.focus()
+    def _expand(self, iid):
         kids = self.tree.get_children(iid)
         if len(kids) == 1 and kids[0].endswith("<dummy>"):
             self.tree.delete(kids[0])
             self._populate(iid, iid)
+        self.tree.item(iid, open=True)
+
+    def _on_open_node(self, _):
+        iid = self.tree.focus()
+        if iid:
+            self._expand(iid)
 
     def _populate_filtered(self, root, q):
         hits = 0
@@ -377,7 +480,7 @@ class FileBrowser(ttk.Frame):
 
     def _on_select(self, _):
         sel = self.tree.selection()
-        if sel and os.path.isfile(sel[0]) and sel[0] != self.path:
+        if sel and sel[0] != self.path and os.path.isfile(sel[0]):
             if not self._confirm_leave():
                 if self.path and self.tree.exists(self.path):
                     self.tree.selection_set(self.path)
@@ -407,20 +510,30 @@ class FileBrowser(ttk.Frame):
             if os.path.getsize(path) > MAX_BYTES:
                 messagebox.showinfo("Too large", "File is larger than 3 MB; not opened.")
                 return
-            raw = open(path, "rb").read()
+            with open(path, "rb") as fh:
+                raw = fh.read()
         except OSError as e:
             messagebox.showerror("Open", str(e))
             return
-        content = ""
-        for enc in ENCODINGS:
-            try:
-                content = raw.decode(enc)
-                break
-            except UnicodeDecodeError:
-                continue
+        if raw.startswith(b"\xef\xbb\xbf"):
+            enc, content = "utf-8-sig", raw.decode("utf-8-sig", errors="replace")
+        else:
+            enc, content = "latin-1", raw.decode("latin-1")
+            for e in ENCODINGS:
+                try:
+                    content, enc = raw.decode(e), e
+                    break
+                except UnicodeDecodeError:
+                    continue
+        same = path == self.path
+        pos = self.text.yview()[0] if same else 0.0
+        ins = self.text.index("insert") if same else "1.0"
         self.enc, self.path = enc, path
         self.crlf = b"\r\n" in raw[:4096]
+        self._disk_sig = file_sig(path)
         content = content.replace("\r\n", "\n")
+        self._kind_cache = None
+        self._ref_cache.clear()
 
         def put():
             self.text.delete("1.0", "end")
@@ -429,9 +542,11 @@ class FileBrowser(ttk.Frame):
         self.text.edit_reset()
         self.text.edit_modified(False)
         self.dirty = False
-        self.seg_idx = 1 if MARKER_RE.search(content) else 0
+        self.text.mark_set("insert", ins)
+        self.text.yview_moveto(pos)
+        self.seg_idx = self._seg_at(self._offset("insert"), content) if same else (1 if MARKER_RE.search(content) else 0)
+        self.seg_idx = max(self.seg_idx, 1 if MARKER_RE.search(content) else 0)
         self._bad_markers = markers_in_control_bodies(content)
-        self._pool_cache.clear()
         if self.detect.get() and self.mode.get() == "grade" and self._should_check_violations():
             h = violation_header(content)
             if h:
@@ -450,26 +565,42 @@ class FileBrowser(ttk.Frame):
         if not self.path:
             return False
         content = self._content()
-        if self._kind():
+        name = os.path.basename(self.path)
+        disk = file_sig(self.path)
+        if disk is not None and self._disk_sig is not None and disk != self._disk_sig:
+            if not messagebox.askyesno(
+                    "File changed on disk",
+                    f"{name} was changed by another program (for example an AI Assessment run or 'Write ML scores') "
+                    "after you opened it.\n\nOverwrite it with your version?\n\n"
+                    "No = keep the version on disk (use Reload to see it)."):
+                return False
+        if self._kind() and disk is not None:
             bak = self.path + ".bak"
             if not os.path.exists(bak):
                 try:
-                    with open(bak, "wb") as fh:
-                        fh.write(open(self.path, "rb").read())
+                    shutil.copy2(self.path, bak)
                 except OSError:
                     pass
+        data = content.replace("\n", "\r\n") if self.crlf else content
+        note = ""
         try:
-            data = content.replace("\n", "\r\n") if getattr(self, "crlf", False) else content
-            with open(self.path, "wb") as fh:
-                fh.write(data.encode(self.enc, errors="replace"))
+            raw = data.encode(self.enc)
+        except UnicodeEncodeError:
+            raw = data.encode("utf-8")
+            note = f" (saved as UTF-8: the text contains characters that {self.enc} cannot store)"
+            self.enc = "utf-8"
+        try:
+            atomic_write(self.path, raw)
         except OSError as e:
-            messagebox.showerror("Save", str(e))
+            messagebox.showerror("Save", f"Could not save {name}:\n{e}")
             return False
+        self._disk_sig = file_sig(self.path)
         self.text.edit_modified(False)
         self.dirty = False
         self._pool_cache.pop(self.path, None)
+        self._ref_cache.clear()
         self._refresh_all()
-        self.status.configure(text=f"Saved {os.path.basename(self.path)}")
+        self.status.configure(text=f"Saved {name}{note}")
         return True
 
     def _on_modified(self, _):
@@ -477,17 +608,15 @@ class FileBrowser(ttk.Frame):
             return
         self.text.edit_modified(False)
         self.dirty = True
-        content = self._content()
         if self.mode.get() == "grade":
-            n = markers_in_control_bodies(content)
+            n = markers_in_control_bodies(self._content())
             if n > self._bad_markers:
                 messagebox.showwarning("Insertion Error", "Cannot insert comments inside control statement bodies!")
                 self.after_idle(self._undo)
                 return
             self._bad_markers = n
-        self._highlight()
-        self._linenumbers()
-        self._update_status_labels()
+        self.file_lbl.configure(text=os.path.basename(self.path or "") + "  *")
+        self._schedule_decorate()
 
     def _undo(self):
         try:
@@ -496,50 +625,75 @@ class FileBrowser(ttk.Frame):
             pass
 
     # ================================================================= decorations
+    def _schedule_decorate(self):
+        """Redraw highlights / line numbers / labels once typing pauses, not on every keystroke."""
+        if self._deco_job:
+            self.after_cancel(self._deco_job)
+        self._deco_job = self.after(DECORATE_DELAY_MS, self._decorate)
+
+    def _decorate(self):
+        self._deco_job = None
+        if not self.path:
+            return
+        content = self._content()
+        self._highlight(content)
+        self._linenumbers(content)
+        self._update_status_labels(content)
+        self._sync_grades(content)
+
     def _refresh_all(self):
-        self._highlight()
-        self._linenumbers()
-        self._update_status_labels()
-        self._build_grades()
+        if self._deco_job:
+            self.after_cancel(self._deco_job)
+            self._deco_job = None
+        content = self._content()
+        self._highlight(content)
+        self._linenumbers(content)
+        self._update_status_labels(content)
+        self._build_grades(content)
         self._build_feedback_tree()
 
-    def _highlight(self):
+    def _highlight(self, content=None):
+        content = self._content() if content is None else content
         for t in ("marker", "grade", "warn"):
             self.text.tag_remove(t, "1.0", "end")
-        content = self._content()
+        st = line_starts(content)
         for m in MARKER_RE.finditer(content):
-            self.text.tag_add("marker", self._at(m.start()), self._at(m.end()))
+            self.text.tag_add("marker", tk_index(m.start(), st), tk_index(m.end(), st))
             g = GRADE_RE.search(m.group(0))
             if g:
-                self.text.tag_add("grade", self._at(m.start() + g.start()), self._at(m.start() + g.end(1)))
+                self.text.tag_add("grade", tk_index(m.start() + g.start(), st), tk_index(m.start() + g.end(1), st))
         for m in re.finditer(r"(?m)^[ \t]*//[ \t]*WARNING!.*$", content):
-            self.text.tag_add("warn", self._at(m.start()), self._at(m.end()))
+            self.text.tag_add("warn", tk_index(m.start(), st), tk_index(m.end(), st))
 
-    def _linenumbers(self):
-        content = self._content()
+    def _linenumbers(self, content=None):
+        content = self._content() if content is None else content
         n = content.count("\n") + 1
-        red = {content.count("\n", 0, m.start()) + 1 for m in MARKER_RE.finditer(content)}
-        self.lnum.configure(state="normal", font=self.font)
-        self.lnum.delete("1.0", "end")
-        self.lnum.insert("1.0", "\n".join(str(i) for i in range(1, n + 1)), "right")
+        self.lnum.configure(state="normal")
+        if n != self._nlines:
+            self.lnum.configure(font=self.font)
+            self.lnum.delete("1.0", "end")
+            self.lnum.insert("1.0", "\n".join(str(i) for i in range(1, n + 1)), "right")
+            self._nlines = n
         self.lnum.tag_remove("red", "1.0", "end")
-        for ln in red:
+        st = line_starts(content)
+        for m in MARKER_RE.finditer(content):
+            ln = bisect.bisect_right(st, m.start())
             self.lnum.tag_add("red", f"{ln}.0", f"{ln}.end")
         self.lnum.configure(state="disabled")
         self.lnum.yview_moveto(self.text.yview()[0])
 
-    def _expected_segments(self):
+    def _expected_segments(self, content=None):
         if self._kind():
-            name, segs = self._ref_segments()
+            name, segs = self._ref_segments(content)
             return name, len(segs)
         return None, None
 
-    def _update_status_labels(self):
+    def _update_status_labels(self, content=None):
         if not self.path:
             return
-        content = self._content()
+        content = self._content() if content is None else content
         n = len(MARKER_RE.findall(content))
-        name, exp = self._expected_segments()
+        name, exp = self._expected_segments(content)
         self.file_lbl.configure(text=os.path.basename(self.path) + ("  *" if self.dirty else ""))
         if exp is None:
             self.seg_lbl.configure(text=f"Segments in file: {n}", fg="black")
@@ -570,22 +724,26 @@ class FileBrowser(ttk.Frame):
                 try:
                     with open(p, newline="", encoding="utf-8-sig") as fh:
                         for r in csv.DictReader(fh):
-                            self._scores[(r["Student_ID"], r["Question_ID"], int(r["Segment_ID"]))] = r
+                            try:
+                                self._scores[(r["Student_ID"], r["Question_ID"], int(r["Segment_ID"]))] = r
+                            except (KeyError, ValueError):
+                                continue
                 except Exception:
                     pass
         return self._scores
 
-    def _build_grades(self):
+    def _build_grades(self, content=None):
         for w in self.grade_inner.winfo_children():
             w.destroy()
-        self.grade_vars = []
+        self.grade_vars, self.grade_entries = [], []
         if not self._kind():
             self.grades.pack_forget()
             return
+        content = self._content() if content is None else content
         self.grades.pack(fill="x", padx=4, before=self.body)
         sid, qn = self._ctx()
-        _, segs = parse_segments(self._content())
-        _, rsegs = self._ref_segments()
+        _, segs = parse_segments(content)
+        _, rsegs = self._ref_segments(content)
         sc = self._score_table()
         heads = ["Segment", "RefScore", "Final grade", "ML", "LLM"]
         for j, h in enumerate(heads):
@@ -603,8 +761,23 @@ class FileBrowser(ttk.Frame):
             self.grade_vars.append(v)
             ttk.Label(self.grade_inner, text=str(i)).grid(row=i, column=0, padx=8, sticky="w")
             ttk.Label(self.grade_inner, text=mx or "-").grid(row=i, column=1, padx=8, sticky="w")
-            ttk.Entry(self.grade_inner, textvariable=v, width=7).grid(row=i, column=2, padx=8)
-            ttk.Label(self.grade_inner, text=r.get("ML_Score", "") or "-").grid(row=i, column=3, padx=8, sticky="w")
+            ent = ttk.Entry(self.grade_inner, textvariable=v, width=7)
+            ent.grid(row=i, column=2, padx=8)
+            ent.bind("<Return>", lambda e: (self.apply_grades(), "break")[1])
+            ent.bind("<FocusIn>", lambda e, k=i: self._focus_segment(k))
+            self._bind_keys(ent)
+            self.grade_entries.append(ent)
+            ml, conf, fg = r.get("ML_Score", "") or "-", r.get("ML_Confidence", ""), "black"
+            try:
+                if ml != "-" and conf != "":
+                    ml += f"  ({float(conf):.0%})"
+                    fg = "#c25e00" if float(conf) < LOW_CONFIDENCE else "black"
+            except ValueError:
+                pass
+            mlw = tk.Label(self.grade_inner, text=ml, fg=fg)
+            mlw.grid(row=i, column=3, padx=8, sticky="w")
+            if fg != "black":
+                tip(mlw, "The ML model is unsure about this segment (low class probability): check it by hand.")
             ttk.Label(self.grade_inner, text=r.get("LLM_Score", "") or "-").grid(row=i, column=4, padx=8, sticky="w")
         notes = []
         for i in range(1, len(segs) + 1):
@@ -625,12 +798,37 @@ class FileBrowser(ttk.Frame):
         bf = ttk.Frame(self.grade_inner)
         bf.grid(row=len(segs) + 1, column=2, columnspan=4, pady=(3, 0), sticky="w")
         tip(ttk.Button(bf, text="Apply grades to text", command=self.apply_grades),
-            "Write the numbers typed in the 'Final grade' boxes into the @grade lines of the text.").pack(side="left", padx=(8, 4))
+            "Write the numbers typed in the 'Final grade' boxes into the @grade lines of the text (or press Enter in a box).").pack(side="left", padx=(8, 4))
         tip(ttk.Button(bf, text="Use ML scores", command=lambda: self.use_scores("ML_Score")),
             "Copy the ML scores of this student into the grades and write them into the text.").pack(side="left", padx=4)
         tip(ttk.Button(bf, text="Use LLM scores", command=lambda: self.use_scores("LLM_Score")),
             "Copy the LLM scores of this student into the grades and write them into the text.").pack(side="left", padx=4)
         self._sum()
+
+    def _sync_grades(self, content):
+        """After typing in the text: keep the grade table in step with the @grade lines (rebuild only if the number of
+        segments changed; never overwrite the box the user is typing in)."""
+        if not self._kind():
+            return
+        segs = parse_segments(content)[1]
+        if len(segs) != len(self.grade_vars):
+            self._build_grades(content)
+            if self.seg_idx > len(segs):
+                self.seg_idx = len(segs)
+            self._build_feedback_tree()
+            return
+        try:
+            focus = self.focus_get()
+        except (KeyError, tk.TclError):      # focus inside a combobox popdown
+            focus = None
+        for v, ent, s in zip(self.grade_vars, self.grade_entries, segs):
+            if ent is not focus and v.get() != str(s.grade):
+                v.set(str(s.grade))
+
+    def _focus_segment(self, idx):
+        if idx != self.seg_idx:
+            self.seg_idx = idx
+            self._build_feedback_tree()
 
     def use_scores(self, key: str):
         """Copy the ML or LLM scores into the grades of this file (segments without a score keep their grade)."""
@@ -646,8 +844,8 @@ class FileBrowser(ttk.Frame):
         if not n:
             messagebox.showinfo("Grades", f"No {label} scores are stored for this file.")
             return
-        self.apply_grades()
-        self.status.configure(text=f"{label} scores applied to {n} segment(s) - press Save to keep them.")
+        if self.apply_grades():
+            self.status.configure(text=f"{label} scores applied to {n} segment(s) - press Save to keep them.")
 
     def _sum(self):
         tot = 0.0
@@ -660,63 +858,91 @@ class FileBrowser(ttk.Frame):
         if hasattr(self, "total_lbl") and self.total_lbl.winfo_exists():
             self.total_lbl.configure(text=f"Total: {tot:g}{mx}")
 
-    def apply_grades(self):
+    def apply_grades(self) -> bool:
+        """Write the grade boxes into the @grade lines, changing only the blocks that differ (keeps undo, cursor, scroll)."""
         content = self._content()
         try:
-            vals = [float(v.get()) for v in self.grade_vars]
+            vals = [float(v.get().strip().replace(",", ".")) for v in self.grade_vars]
         except ValueError:
             messagebox.showwarning("Grades", "Grades must be numbers.")
-            return
-        if len(vals) != len(MARKER_RE.findall(content)):
-            return
-        for i, v in enumerate(vals, 1):
-            content = set_grade(content, i, v)
-        pos = self.text.yview()[0]
+            return False
+        blocks = list(MARKER_RE.finditer(content))
+        if len(vals) != len(blocks):
+            messagebox.showwarning("Grades", f"The text has {len(blocks)} ASSESSMENT blocks but the table has {len(vals)} "
+                                             "rows. The table has been refreshed; please check the grades again.")
+            self._build_grades(content)
+            return False
+        if any(v < 0 for v in vals):
+            messagebox.showwarning("Grades", "Grades cannot be negative.")
+            return False
+        _, rsegs = self._ref_segments(content)
+        over = [f"segment {i}: {v:g} > max {r.grade}" for i, (v, r) in enumerate(zip(vals, rsegs), 1) if v > r.grade]
+        if over and not messagebox.askyesno("Grades", "These grades are above the segment maximum:\n  "
+                                            + "\n  ".join(over) + "\n\nApply anyway?"):
+            return False
+        changes = []
+        for m, v in zip(blocks, vals):
+            new = set_grade(m.group(0), 1, v)
+            if new != m.group(0):
+                changes.append((m.start(), m.end(), new))
+        if not changes:
+            self.status.configure(text="Grades already match the text.")
+            return True
+        st = line_starts(content)
+        ins, pos = self.text.index("insert"), self.text.yview()[0]
 
         def put():
-            self.text.delete("1.0", "end")
-            self.text.insert("1.0", content)
+            for s, e, new in reversed(changes):
+                self.text.delete(tk_index(s, st), tk_index(e, st))
+                self.text.insert(tk_index(s, st), new)
         self._edit(put)
+        self.text.mark_set("insert", ins)
         self.text.yview_moveto(pos)
-        self.status.configure(text="Grades applied to text - press Save to keep them.")
+        self.status.configure(text="Grades applied to text - press Save (Ctrl+S) to keep them.")
+        return True
 
     # ================================================================= feedback tree
     def _siblings_annotated(self):
         """Files whose grades/feedback are offered for reuse: the annotated files of the question, plus original student
-        files of the question that were segmented / graded by hand and have no annotated copy."""
-        k = self._kind()
-        if not k:
+        files of the question that have no annotated copy (those without ASSESSMENT blocks contribute nothing).
+        The listing is cached until a file is added / removed in the question folder."""
+        if not self._kind():
             return []
-        qdir = os.path.dirname(os.path.dirname(self.path)) if k == "annotated" else os.path.dirname(self.path)
+        qdir = self._qdir()
         adir = os.path.join(qdir, "Assessment")
+        key = (file_sig(qdir), file_sig(adir))
+        hit = self._sib_cache.get(qdir)
+        if hit and hit[0] == key:
+            return hit[1]
         out, seen = [], set()
-        if os.path.isdir(adir):
-            for f in sorted(os.listdir(adir), key=natural):
-                if f.endswith("_annotated.txt"):
-                    out.append(os.path.join(adir, f))
-                    seen.add(f[: -len("_annotated.txt")])
-        for f in sorted(os.listdir(qdir), key=natural):
-            p = os.path.join(qdir, f)
-            if (os.path.isfile(p) and re.match(r"^S\d+", f, re.I) and os.path.splitext(f)[1].lower() in CODE_EXT
-                    and student_id_from_file(f) not in seen):
-                try:
-                    if MARKER_RE.search(open(p, encoding="utf-8", errors="replace").read()):
-                        out.append(p)
-                except OSError:
-                    pass
+        try:
+            if os.path.isdir(adir):
+                for f in sorted(os.listdir(adir), key=natural):
+                    if f.endswith("_annotated.txt"):
+                        out.append(os.path.join(adir, f))
+                        seen.add(f[: -len("_annotated.txt")])
+            for f in sorted(os.listdir(qdir), key=natural):
+                if (STUDENT_FILE_RE.match(f) and os.path.splitext(f)[1].lower() in CODE_EXT
+                        and student_id_from_file(f) not in seen and os.path.isfile(os.path.join(qdir, f))):
+                    out.append(os.path.join(qdir, f))
+        except OSError:
+            pass
+        self._sib_cache[qdir] = (key, out)
         return out
 
     def _parsed(self, p):
-        try:
-            mt = os.path.getmtime(p)
-        except OSError:
+        sig = file_sig(p)
+        if sig is None:
             return None
         c = self._pool_cache.get(p)
-        if c and c[0] == mt:
+        if c and c[0] == sig:
             return c[1]
-        text = open(p, encoding="utf-8", errors="replace").read()
+        try:
+            text = read_text(p)
+        except OSError:
+            return None
         data = (get_ref_tag(text), parse_segments(text)[1])
-        self._pool_cache[p] = (mt, data)
+        self._pool_cache[p] = (sig, data)
         return data
 
     def _pool(self, idx):
@@ -745,7 +971,9 @@ class FileBrowser(ttk.Frame):
         return pool
 
     def _build_feedback_tree(self):
+        self._hide_tip()
         self.fb_tree.delete(*self.fb_tree.get_children())
+        self._fb_map, self._pool_cur = {}, {}
         if not self._kind():
             self.fb_title.configure(text="FEEDBACKS")
             self.fb_tree.insert("", "end", iid="hint", text="Open a student file (S#####.txt)")
@@ -756,44 +984,55 @@ class FileBrowser(ttk.Frame):
             self.fb_tree.insert("", "end", iid="hint", text="No ASSESSMENT block in this file")
             return
         self.fb_title.configure(text=f"FEEDBACKS - Segment {self.seg_idx}")
-        pool = self._pool(self.seg_idx)
+        pool = self._pool_cur = self._pool(self.seg_idx)
         if not pool:
             self.fb_tree.insert("", "end", iid="hint", text="No grades/feedback yet for this segment")
             return
+        n = 0
         for g in sorted(pool, key=lambda x: float(x)):
-            gid = self.fb_tree.insert("", "end", iid=f"g:{g}", text=f"{g} pts", open=True)
-            for fb, (cnt, code) in sorted(pool[g].items(), key=lambda kv: (-kv[1][0], kv[0])):
+            gid = self.fb_tree.insert("", "end", text=f"{g} pts", open=True)
+            for fb, (cnt, _code) in sorted(pool[g].items(), key=lambda kv: (-kv[1][0], kv[0])):
                 label = fb if fb else "(no feedback text)"
-                self.fb_tree.insert(gid, "end", iid=f"f:{g}:{fb}", text=label + (f"  (x{cnt})" if cnt > 1 else ""))
+                n += 1
+                iid = f"f{n}"            # synthetic ids: feedback text may contain characters Tk cannot use in an id
+                self._fb_map[iid] = (g, fb)
+                self.fb_tree.insert(gid, "end", iid=iid, text=label + (f"  (x{cnt})" if cnt > 1 else ""))
 
-    def _seg_at(self, offset):
-        return sum(1 for m in MARKER_RE.finditer(self._content()) if m.start() <= offset)
+    def _seg_at(self, offset, content=None):
+        content = self._content() if content is None else content
+        return sum(1 for m in MARKER_RE.finditer(content) if m.start() <= offset)
 
-    def _on_click(self, e):
-        self._hide_tip()
-        off = self._offset(f"@{e.x},{e.y}")
-        n = self._seg_at(off)
+    def _track_cursor(self, index):
+        n = self._seg_at(self._offset(index))
         if n != self.seg_idx and n >= 1:
             self.seg_idx = n
             self._build_feedback_tree()
+
+    def _on_click(self, e):
+        self._hide_tip()
+        self._track_cursor(f"@{e.x},{e.y}")
+
+    def _on_key_move(self, e):
+        if e.keysym in ("Up", "Down", "Prior", "Next", "Home", "End") and self.path:
+            self._track_cursor("insert")
 
     def _on_fb_select(self, _):
         self._hide_tip()
         if self._tip_job:
             self.after_cancel(self._tip_job)
+            self._tip_job = None
         sel = self.fb_tree.selection()
-        if sel and sel[0].startswith("f:"):
+        if sel and sel[0] in self._fb_map:
             x, y = self.winfo_pointerx(), self.winfo_pointery()
             self._tip_job = self.after(300, lambda: self._show_tip(sel[0], x, y))
 
-    def _sel_item(self, iid):
-        _, g, fb = iid.split(":", 2)
-        gf = float(g)
-        return (int(gf) if gf.is_integer() else gf), fb
-
     def _show_tip(self, iid, x, y):
-        g, fb = self._sel_item(iid)
-        code = self._pool(self.seg_idx).get(g, {}).get(fb)
+        self._tip_job = None
+        item = self._fb_map.get(iid)
+        if not item:
+            return
+        g, fb = item
+        code = self._pool_cur.get(g, {}).get(fb)
         if not code:
             return
         snippet = "\n".join(code[1].splitlines()[:18])
@@ -814,15 +1053,22 @@ class FileBrowser(ttk.Frame):
                 pass
             self._tip = None
 
-    def _on_fb_double(self, e):
+    def _apply_fb_item(self, iid):
         self._hide_tip()
         if self._tip_job:
             self.after_cancel(self._tip_job)
-        iid = self.fb_tree.identify_row(e.y)
-        if not iid or not iid.startswith("f:"):
-            return
-        g, fb = self._sel_item(iid)
-        self.use_feedback(self.seg_idx, g, fb)
+            self._tip_job = None
+        item = self._fb_map.get(iid)
+        if item:
+            self.use_feedback(self.seg_idx, *item)
+
+    def _on_fb_double(self, e):
+        self._apply_fb_item(self.fb_tree.identify_row(e.y))
+
+    def _on_fb_return(self, _):
+        sel = self.fb_tree.selection()
+        if sel:
+            self._apply_fb_item(sel[0])
 
     def use_feedback(self, idx, grade, feedback):
         content = self._content()
@@ -833,12 +1079,12 @@ class FileBrowser(ttk.Frame):
         new = f"/** ASSESSMENT\n * @grade {grade} pts\n * @feedback {feedback}\n */"
         if m.group(0).split() == new.split():
             return                      # same grade+feedback already there: not counted as reuse
-        self._edit(lambda: (self.text.delete(self._at(m.start()), self._at(m.end())),
-                            self.text.insert(self._at(m.start()), new)))
-        self.text.edit_separator()
-        self.reuse_count += 1
-        self._save_stats()
-        self.save()
+        st = line_starts(content)
+        self._edit(lambda: (self.text.delete(tk_index(m.start(), st), tk_index(m.end(), st)),
+                            self.text.insert(tk_index(m.start(), st), new)))
+        if self.save():
+            self.reuse_count += 1
+            self._save_stats()
 
     # ================================================================= segmentation-mode / grading-mode double click
     def _on_double(self, e):
@@ -846,7 +1092,7 @@ class FileBrowser(ttk.Frame):
         off = self._offset(idx)
         if self.mode.get() == "grade":
             n = self._seg_at(off)
-            if n >= 1:
+            if n >= 1 and n != self.seg_idx:
                 self.seg_idx = n
                 self._build_feedback_tree()
             return                                  # normal word-selection behaviour
@@ -854,7 +1100,10 @@ class FileBrowser(ttk.Frame):
         return "break"
 
     def _segmentation_click(self, idx, off):
+        if not self.path:
+            return
         content = self._content()
+        st = line_starts(content)
         line_no = int(idx.split(".")[0])
         line = self.text.get(f"{line_no}.0", f"{line_no}.end")
         blocks = list(MARKER_RE.finditer(content))
@@ -870,12 +1119,11 @@ class FileBrowser(ttk.Frame):
                 s = content.rfind("\n", 0, hit.start()) + 1
                 e = content.find("\n", hit.end())
                 e = len(content) if e < 0 else e + 1
-                self._edit(lambda: self.text.delete(self._at(s), self._at(e)))
+                self._edit(lambda: self.text.delete(tk_index(s, st), tk_index(e, st)))
             elif "@grade" in line and not re.search(r"@grade\s+0\b", line):
-                i = blocks.index(hit) + 1
-                new = set_grade(content, i, 0)
-                self._edit(lambda: (self.text.delete(self._at(hit.start()), self._at(hit.end())),
-                                    self.text.insert(self._at(hit.start()), MARKER_RE.findall(new)[i - 1])))
+                new = set_grade(hit.group(0), 1, 0)
+                self._edit(lambda: (self.text.delete(tk_index(hit.start(), st), tk_index(hit.end(), st)),
+                                    self.text.insert(tk_index(hit.start(), st), new)))
             else:
                 return
         else:
@@ -887,11 +1135,16 @@ class FileBrowser(ttk.Frame):
     # ================================================================= navigation & audit
     def _nav_files(self):
         folder = os.path.dirname(self.path)
+        try:
+            names = sorted(os.listdir(folder), key=natural)
+        except OSError:
+            return []
         if self._is_annotated():
-            return [os.path.join(folder, f) for f in sorted(os.listdir(folder), key=natural) if f.endswith("_annotated.txt")]
-        return [os.path.join(folder, f) for f in sorted(os.listdir(folder), key=natural)
-                if os.path.isfile(os.path.join(folder, f)) and os.path.splitext(f)[1].lower() in CODE_EXT
-                and not f.startswith(".")]
+            return [os.path.join(folder, f) for f in names if f.endswith("_annotated.txt")]
+        student = self._kind() == "student"
+        return [os.path.join(folder, f) for f in names
+                if os.path.splitext(f)[1].lower() in CODE_EXT and not f.startswith(".")
+                and (not student or STUDENT_FILE_RE.match(f)) and os.path.isfile(os.path.join(folder, f))]
 
     def step(self, d):
         if not self.path:
@@ -899,20 +1152,43 @@ class FileBrowser(ttk.Frame):
         if self.dirty and not self.save():
             return
         files = self._nav_files()
-        if self.path not in files:
+        norm = os.path.normcase(os.path.abspath(self.path))
+        pos = next((i for i, f in enumerate(files) if os.path.normcase(os.path.abspath(f)) == norm), None)
+        if pos is None:
             return
-        i = files.index(self.path) + d
+        i = pos + d
         if 0 <= i < len(files):
             self.load(files[i])
             self._reveal_in_tree(files[i])
+            self.status.configure(text=f"File {i + 1} of {len(files)} in this folder.")
+        else:
+            self.status.configure(text=f"This is the {'last' if d > 0 else 'first'} file in this folder ({len(files)} files).")
 
     def _reveal_in_tree(self, p):
+        """Select p in the file tree, expanding the (lazily loaded) folders above it."""
+        root = self.root_dir()
+        if not self.tree.exists(p) and root and not self.search.get().strip():
+            try:
+                rel = os.path.relpath(os.path.dirname(p), root)
+            except ValueError:
+                return
+            if rel.startswith(".."):
+                return
+            cur = root
+            for part in ([] if rel == "." else rel.split(os.sep)):
+                cur = os.path.join(cur, part)
+                if not self.tree.exists(cur):
+                    return
+                self._expand(cur)
         if self.tree.exists(p):
             self.tree.selection_set(p)
+            self.tree.focus(p)
             self.tree.see(p)
 
     def audit(self):
         """List annotated files with a wrong segment count or malformed grades (original CAGE 'Check Segments')."""
+        if self.dirty and not self.save():
+            return
         root = self.root_dir()
         if self._kind() == "annotated":
             qdirs = [os.path.dirname(os.path.dirname(self.path))]
@@ -934,7 +1210,7 @@ class FileBrowser(ttk.Frame):
                 total += 1
                 p = os.path.join(ad, f)
                 try:
-                    text = open(p, encoding="utf-8", errors="replace").read()
+                    text = read_text(p)
                     _, exp = ref_for_annotated(p)
                     n = len(MARKER_RE.findall(text))
                     why = []
@@ -963,8 +1239,13 @@ class FileBrowser(ttk.Frame):
         lb.pack(fill="both", expand=True)
         for _, label in bad:
             lb.insert("end", label)
-        ttk.Label(win, text="Double-click an entry to open the file.").pack(side="bottom", anchor="w", padx=6)
-        lb.bind("<Double-Button-1>", lambda e: lb.curselection() and self.open_path(bad[lb.curselection()[0]][0]))
+        ttk.Label(win, text="Double-click an entry (or press Enter) to open the file.").pack(side="bottom", anchor="w", padx=6)
+
+        def open_sel(_=None):
+            if lb.curselection():
+                self.open_path(bad[lb.curselection()[0]][0])
+        lb.bind("<Double-Button-1>", open_sel)
+        lb.bind("<Return>", open_sel)
 
     # ================================================================= misc actions
     def _call(self, fn):
@@ -982,12 +1263,16 @@ class FileBrowser(ttk.Frame):
             messagebox.showwarning("Exam folder", "Select the exam folder first.")
             return
         try:
+            self.configure(cursor="watch")
+            self.update_idletasks()
             out = self.on_export(root)
             self._scores = None
             self.status.configure(text=f"Final scores updated: {out}")
             messagebox.showinfo("Final scores", f"Wrote new Output_Final_<date>.csv and final_scores_<date>.csv in:\n{out}")
         except Exception as e:
             messagebox.showerror("Final scores", f"{type(e).__name__}: {e}")
+        finally:
+            self.configure(cursor="")
 
     def reveal(self):
         p = self.path or self.root_dir()

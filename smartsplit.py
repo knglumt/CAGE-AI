@@ -47,6 +47,76 @@ def code_lines(lines: List[str]) -> List[str]:
     return [l for l in lines if l.strip() and not is_comment(l)]
 
 
+def mask_comments(lines: List[str]) -> List[str]:
+    """Lines whose part inside a MULTI-LINE /* ... */ comment is replaced by spaces, so such a comment cannot add
+    braces, tokens or statement starts. Lines not touched by a multi-line comment are returned unchanged (single-line
+    comments are already handled by strip_code / is_comment). String and char literals are respected."""
+    out, in_block = [], False
+    for line in lines:
+        started_inside = in_block
+        buf, i, n = [], 0, len(line)
+        while i < n:
+            if in_block:
+                if line.startswith("*/", i):
+                    buf.append("  ")
+                    i += 2
+                    in_block = False
+                else:
+                    buf.append(" ")
+                    i += 1
+            elif line.startswith("/*", i):
+                buf.append("  ")
+                i += 2
+                in_block = True
+            elif line.startswith("//", i):
+                buf.append(line[i:])
+                break
+            elif line[i] in "\"'":
+                q, j = line[i], i + 1
+                while j < n and line[j] != q:
+                    j += 2 if line[j] == "\\" else 1
+                buf.append(line[i:j + 1])
+                i = j + 1
+            else:
+                buf.append(line[i])
+                i += 1
+        spans = started_inside or in_block
+        out.append("".join(buf) if spans else line)
+    return out
+
+
+_NAME_BEFORE_PAREN = re.compile(r"([A-Za-z_]\w*)\s*\(")
+_NOT_DECL = re.compile(r"^\s*(return|new|else|if|while|for|switch|case|throw|do|catch)\b")
+
+
+def ref_method_name(ref_text: str) -> Optional[str]:
+    """Name of the method in the reference (the first code line with '(' before the first assessment block)."""
+    m = re.search(r"/\*\*\s*ASSESSMENT\b", ref_text, re.I)
+    pre = mask_comments(re.split(r"\r\n|\n|\r", ref_text[: m.start()] if m else ref_text))
+    for line in code_lines(pre):
+        if re.match(r"^\s*/\*\s*RefCode\w*\s*\*/\s*$", line, re.I):
+            continue
+        s = strip_code(line)
+        if "(" in s:
+            mm = _NAME_BEFORE_PAREN.search(s)
+            return mm.group(1) if mm else None
+    return None
+
+
+def method_start(lines: List[str], name: Optional[str]) -> int:
+    """Index of the line that declares method `name` when it is NOT the first code line (the student wrapped it in a
+    class or wrote helper methods above it); 0 otherwise."""
+    if not name:
+        return 0
+    decl = re.compile(r"^\s*(?:[\w<>\[\],*&]+\s+)+[*&]?\s*(?:\w+\s*::\s*)*" + re.escape(name) + r"\s*\(")
+    first = next((i for i, l in enumerate(lines) if l.strip() and not is_comment(l)), 0)
+    for i, l in enumerate(lines):
+        s = strip_code(l)
+        if decl.match(s) and not _NOT_DECL.match(s) and not s.rstrip().endswith(";"):
+            return 0 if i == first else i
+    return 0
+
+
 def features(lines: List[str]) -> Counter:
     c: Counter = Counter()
     for ln in lines:
@@ -167,6 +237,30 @@ def smart_cuts(lines: List[str], ref_segs: List[List[str]], cfg: Optional[dict] 
     refK = [kind(code_lines(s)[0]) if code_lines(s) else "" for s in ref_segs]
 
     cache: Dict[Tuple[int, int, int], float] = {}
+    # Token counts per line, accumulated per start line: the counter of lines[a:b] is the sum of its line counters
+    # (features() is per-line), so every range is built once instead of re-tokenising it for every segment k.
+    line_f = [features([l]) if (l.strip() and not is_comment(l)) else None for l in lines]
+    stops = set(pts)
+    ranges: Dict[Tuple[int, int], Tuple[Counter, int, int]] = {}
+
+    def range_info(a: int, b: int) -> Tuple[Counter, int, int]:
+        """(token counter, number of code lines, index of the first code line or -1) of lines[a:b]."""
+        hit = ranges.get((a, b))
+        if hit is not None:
+            return hit
+        acc, cnt, first = Counter(), 0, -1
+        for i in range(a, len(lines) + 1):
+            if i in stops or i == a or i == b or i == len(lines):
+                ranges[(a, i)] = (Counter(acc), cnt, first)
+            if i == len(lines):
+                break
+            if line_f[i] is not None:
+                acc.update(line_f[i])
+                cnt += 1
+                if first < 0:
+                    first = i
+        return ranges.get((a, b)) or ranges[(a, min(max(b, a), len(lines)))]
+
     # where each segment is expected to start if the student's code were laid out like the reference
     tot_r = max(1, sum(refL))
     span = max(1, min(end, len(lines)) - body_start)
@@ -179,19 +273,18 @@ def smart_cuts(lines: List[str], ref_segs: List[List[str]], cfg: Optional[dict] 
         key = (k, a, b)
         if key in cache:
             return cache[key]
-        sl = code_lines(lines[a:b])
+        fs, nsl, first = range_info(a, b)
         empty = (c["sim_w"] + c["first_w"] + (c["kind_w"] if refK[k] else 0) + c["cov_w"] * (1 if refC[k] else 0)
                  + c["len_w"] * math.log(refL[k] + 1))
-        if not sl:
+        if not nsl:
             v = empty
         else:
-            fs = features(sl)
             cs = ctrl_set(fs)
             cov = c["cov_w"] * ((1 - len(cs & refC[k]) / len(refC[k])) if refC[k] else 0)
-            kc = c["kind_w"] if refK[k] and kind(sl[0]) != refK[k] else 0
+            kc = c["kind_w"] if refK[k] and kind(lines[first]) != refK[k] else 0
             v = (kc + cov + c["sim_w"] * (1 - cosine(fs, refF[k]))
-                 + c["first_w"] * (1 - cosine(features(sl[:1]), refFirst[k]))
-                 + c["len_w"] * abs(math.log((len(sl) + 1) / (refL[k] + 1))))
+                 + c["first_w"] * (1 - cosine(line_f[first], refFirst[k]))
+                 + c["len_w"] * abs(math.log((nsl + 1) / (refL[k] + 1))))
             if refC[k] and not (cs & refC[k]):          # none of the loops / branches / return the reference
                 v = max(v, empty)                       # segment has: that is as good as having nothing for it
         v += c["prop_w"] * abs(a - exp_start[k]) / span
@@ -203,11 +296,11 @@ def smart_cuts(lines: List[str], ref_segs: List[List[str]], cfg: Optional[dict] 
     bp = [[-1] * m for _ in range(n)]
     pre_f = features(ref_pre or [])
     for j in range(m):
-        lead = code_lines(lines[body_start:pts[j]])
         if ref_pre and c["use_pre"]:     # the reference has declarations before its first block: the student's leading lines should look alike
+            lead = code_lines(lines[body_start:pts[j]])
             dp[0][j] = c["pre_w"] * (1 - cosine(features(lead), pre_f)) + c["len_w"] * abs(math.log((len(lead) + 1) / (len(ref_pre) + 1)))
         else:
-            dp[0][j] = c["lead_w"] * len(lead)
+            dp[0][j] = c["lead_w"] * range_info(body_start, pts[j])[1]
     last_end = min(end, len(lines))
     best, best_j = INF, -1
     for k in range(n):

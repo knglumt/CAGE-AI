@@ -7,7 +7,7 @@ import re
 import time
 from typing import Dict, List, Optional
 
-from segments import parse_segments, ref_for_annotated
+from segments import parse_segments, read_text, ref_for_annotated
 
 from mailer import read_roster
 
@@ -40,7 +40,7 @@ def collect_final_rows(exam_dir: str) -> List[dict]:
             p = os.path.join(ad, f)
             sid = f[: -len("_annotated.txt")]
             name, rsegs = ref_for_annotated(p)
-            segs = parse_segments(open(p, encoding="utf-8", errors="replace").read())[1]
+            segs = parse_segments(read_text(p))[1]
             if not rsegs or len(segs) != len(rsegs):
                 continue
             for rs, ss in zip(rsegs, segs):

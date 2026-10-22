@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
@@ -24,9 +25,30 @@ def _num(x: float):
     return int(x) if float(x).is_integer() else x
 
 
+def atomic_write(path: str, data, encoding: str = "utf-8") -> None:
+    """Write via a temp file + os.replace, so readers never see a half-written file. Text is written in text mode
+    (platform line endings, as open(path, "w") did); bytes are written unchanged."""
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        if isinstance(data, bytes):
+            with open(tmp, "wb") as fh:
+                fh.write(data)
+        else:
+            with open(tmp, "w", encoding=encoding) as fh:
+                fh.write(data)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
 def read_text(path: str) -> str:
     """Text of a source file: UTF-8 (BOM removed), else Windows-1254 (Turkish) / Latin-1 as exported by the exam system."""
-    data = open(path, "rb").read()
+    with open(path, "rb") as fh:
+        data = fh.read()
     for enc in ("utf-8-sig", "cp1254", "latin-1"):
         try:
             return data.decode(enc)
@@ -130,14 +152,26 @@ def matching_brace(text: str, open_pos: int) -> int:
     return -1
 
 
+def _brace_pairs(text: str) -> dict:
+    """{open offset: close offset} for every '{' in one pass (same pairing as matching_brace)."""
+    pairs, stack = {}, []
+    for i, c in enumerate(text):
+        if c == "{":
+            stack.append(i)
+        elif c == "}" and stack:
+            pairs[stack.pop()] = i
+    return pairs
+
+
 def control_body_ranges(text: str):
     """(open_brace, close_brace) offsets of if/for/while/... bodies."""
-    out = []
+    out, pairs = [], None
     for m in CONTROL_RE.finditer(text):
         o = text.find("{", m.start())
-        c = matching_brace(text, o)
         if o >= 0:
-            out.append((o, c if c >= 0 else len(text)))
+            if pairs is None:
+                pairs = _brace_pairs(text)
+            out.append((o, pairs.get(o, len(text))))
     return out
 
 
@@ -217,7 +251,7 @@ def ref_for_annotated(annotated_path: str):
             tag = get_ref_tag(read_text(os.path.join(qdir, f)))
             break
     p = refs[choose_ref_key(refs, tag)]
-    return os.path.splitext(os.path.basename(p))[0], parse_segments(read_text(p))[1]
+    return os.path.splitext(os.path.basename(p))[0], ref_segments(p)
 
 
 def ref_for_text(qdir: str, student_text: str):
@@ -226,4 +260,22 @@ def ref_for_text(qdir: str, student_text: str):
     if not refs:
         return None, []
     p = refs[choose_ref_key(refs, get_ref_tag(student_text))]
-    return os.path.splitext(os.path.basename(p))[0], parse_segments(read_text(p))[1]
+    return os.path.splitext(os.path.basename(p))[0], ref_segments(p)
+
+
+_REF_CACHE: dict = {}
+
+
+def ref_segments(path: str) -> List[Segment]:
+    """Segments of a reference file, re-parsed only when the file changes."""
+    try:
+        st = os.stat(path)
+        key = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return []
+    hit = _REF_CACHE.get(path)
+    if hit and hit[0] == key:
+        return hit[1]
+    segs = parse_segments(read_text(path))[1]
+    _REF_CACHE[path] = (key, segs)
+    return segs

@@ -252,7 +252,11 @@ def annotate(student_text: str, ref_text: str, cfg: Optional[dict] = None) -> st
             raise SplitError("split points collide")
     else:                                               # improved: empty segments allowed (blocks are stacked)
         import smartsplit
-        pos, _end = smartsplit.smart_cuts(lines, ref_lists, cfg, smartsplit.ref_preamble(ref_text))
+        masked = smartsplit.mask_comments(lines)
+        off = smartsplit.method_start(masked, smartsplit.ref_method_name(ref_text))   # >0: method inside a class / after helpers
+        cuts, _end = smartsplit.smart_cuts(masked[off:], [smartsplit.mask_comments(s) for s in ref_lists], cfg,
+                                           smartsplit.ref_preamble(ref_text))
+        pos = [p + off for p in cuts]
     pos = [keep[p] if p < len(keep) else len(full) for p in pos]     # back to the real line numbers
     out: List[str] = []
     prev = 0
