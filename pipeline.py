@@ -221,7 +221,7 @@ class Pipeline:
         lang = detect_language(ref.text + "\n" + text, self.cfg.get("language", "auto"), ref.path)
         adir = os.path.join(q.path, "Assessment")
         os.makedirs(adir, exist_ok=True)
-        ann_path = os.path.join(adir, f"{sid}_annotated.txt")
+        ann_path = os.path.join(adir, f"{sid}.txt")
 
         # 1) annotated file (cached)
         annotated = None
@@ -417,7 +417,7 @@ class Pipeline:
                     by.setdefault((r["Question_ID"], r["Student_ID"]), {})[int(r["Segment_ID"])] = r[key]
         files = 0
         for (qn, sid), grades in by.items():
-            ap = os.path.join(exam_dir, qn, "Assessment", f"{sid}_annotated.txt")
+            ap = os.path.join(exam_dir, qn, "Assessment", f"{sid}.txt")
             if not os.path.exists(ap):
                 continue
             t = read_text(ap)
@@ -451,7 +451,7 @@ class Pipeline:
         rows = []
         for q in questions:
             for sid, p in sorted(q.students.items()):
-                ap = os.path.join(q.path, "Assessment", f"{sid}_annotated.txt")
+                ap = os.path.join(q.path, "Assessment", f"{sid}.txt")
                 if not os.path.exists(ap):
                     continue
                 ref = self.pick_ref(q, read_text(p))
