@@ -238,10 +238,10 @@ def list_ref_files(qdir: str):
 
 
 def ref_for_annotated(annotated_path: str):
-    """(ref_name, [Segment]) of the reference used for an Assessment/<ID>_annotated.txt file, or (None, [])."""
+    """(ref_name, [Segment]) of the reference used for an Assessment/<ID>.txt file, or (None, [])."""
     adir = os.path.dirname(annotated_path)
     qdir = os.path.dirname(adir)
-    sid = os.path.basename(annotated_path)[: -len("_annotated.txt")]
+    sid = os.path.splitext(os.path.basename(annotated_path))[0]
     refs = list_ref_files(qdir)
     if not refs:
         return None, []
