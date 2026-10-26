@@ -1,7 +1,7 @@
 {
-  "llm_url": "https://ai-gateway.stm.com.tr/v1",
-  "api_key": "stm_ak_dZwPy8P9A54GMc4w-f67JP07SaxiFdR-",
-  "model": "stm-aksakal",
+  "llm_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
+  "api_key": "AQ.Ab8RN6KaABTLkLazEDNBM5Vssn2XZfz_q2W2OIn6cDkFHzlTnA",
+  "model": "gemini-3.8-flash",
   "temperature": 0.0,
   "timeout_seconds": 180,
   "max_retries": 6,
