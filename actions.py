@@ -71,7 +71,7 @@ def send_mails(parent, exam_dir: str, mode: str, load_config, base_dir: str, bef
     ttk.Label(top, text="Files to send:").grid(row=3, column=0, sticky="w")
     vcb = ttk.Combobox(top, state="readonly", width=24, textvariable=var, values=["Annotated Files", "Student Files"])
     vcb.grid(row=3, column=1, sticky="w", padx=6)
-    tip(vcb, "Annotated Files: the annotated code with the assessment blocks (Assessment/<ID>_annotated.txt).\n"
+    tip(vcb, "Annotated Files: the annotated code with the assessment blocks (Assessment/<ID>.txt).\n"
              "Student Files: the original student files as submitted/graded in the question folders.")
     log = tk.Text(win, state="disabled", height=14, font=("TkFixedFont", 10))
     log.pack(fill="both", expand=True, padx=8)
