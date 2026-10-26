@@ -304,7 +304,7 @@ class FileBrowser(ttk.Frame):
                               else "Grading mode: click in a segment, double-click a feedback on the right to apply it.")
 
     def _kind(self):
-        """'annotated' (Assessment/<ID>_annotated.txt), 'student' (an original S#####.txt next to RefCode files) or None."""
+        """'annotated' (Assessment/<ID>.txt), 'student' (an original S#####.txt next to RefCode files) or None."""
         if not self.path:
             return None
         if self._kind_cache and self._kind_cache[0] == self.path:
@@ -312,7 +312,8 @@ class FileBrowser(ttk.Frame):
         base = os.path.basename(self.path)
         d = os.path.dirname(self.path)
         k = None
-        if base.endswith("_annotated.txt"):
+        if (os.path.splitext(base)[1].lower() in CODE_EXT and STUDENT_FILE_RE.match(base)
+                and os.path.basename(d).lower() == "assessment"):
             k = "annotated"
         elif (os.path.splitext(base)[1].lower() in CODE_EXT and STUDENT_FILE_RE.match(base)
               and os.path.basename(d).lower() != "assessment"):
@@ -334,7 +335,7 @@ class FileBrowser(ttk.Frame):
         """(student id, question folder name) of the open student / annotated file."""
         base = os.path.basename(self.path)
         if self._kind() == "annotated":
-            return base[: -len("_annotated.txt")], os.path.basename(os.path.dirname(os.path.dirname(self.path)))
+            return os.path.splitext(base)[0], os.path.basename(os.path.dirname(os.path.dirname(self.path)))
         return student_id_from_file(base), os.path.basename(os.path.dirname(self.path))
 
     def _ref_segments(self, content=None):
@@ -918,9 +919,9 @@ class FileBrowser(ttk.Frame):
         try:
             if os.path.isdir(adir):
                 for f in sorted(os.listdir(adir), key=natural):
-                    if f.endswith("_annotated.txt"):
+                    if os.path.splitext(f)[1].lower() in CODE_EXT and STUDENT_FILE_RE.match(f):
                         out.append(os.path.join(adir, f))
-                        seen.add(f[: -len("_annotated.txt")])
+                        seen.add(os.path.splitext(f)[0])
             for f in sorted(os.listdir(qdir), key=natural):
                 if (STUDENT_FILE_RE.match(f) and os.path.splitext(f)[1].lower() in CODE_EXT
                         and student_id_from_file(f) not in seen and os.path.isfile(os.path.join(qdir, f))):
@@ -977,7 +978,7 @@ class FileBrowser(ttk.Frame):
         if not self._kind():
             self.fb_title.configure(text="FEEDBACKS")
             self.fb_tree.insert("", "end", iid="hint", text="Open a student file (S#####.txt)")
-            self.fb_tree.insert("", "end", iid="hint2", text="or an Assessment/*_annotated.txt file")
+            self.fb_tree.insert("", "end", iid="hint2", text="or an Assessment/*.txt file")
             return
         if self.seg_idx < 1:
             self.fb_title.configure(text="FEEDBACKS")
@@ -1140,7 +1141,9 @@ class FileBrowser(ttk.Frame):
         except OSError:
             return []
         if self._is_annotated():
-            return [os.path.join(folder, f) for f in names if f.endswith("_annotated.txt")]
+            return [os.path.join(folder, f) for f in names
+                    if os.path.splitext(f)[1].lower() in CODE_EXT and STUDENT_FILE_RE.match(f)
+                    and os.path.isfile(os.path.join(folder, f))]
         student = self._kind() == "student"
         return [os.path.join(folder, f) for f in names
                 if os.path.splitext(f)[1].lower() in CODE_EXT and not f.startswith(".")
@@ -1205,7 +1208,7 @@ class FileBrowser(ttk.Frame):
             if not os.path.isdir(ad):
                 continue
             for f in sorted(os.listdir(ad), key=natural):
-                if not f.endswith("_annotated.txt"):
+                if not (os.path.splitext(f)[1].lower() in CODE_EXT and STUDENT_FILE_RE.match(f)):
                     continue
                 total += 1
                 p = os.path.join(ad, f)
