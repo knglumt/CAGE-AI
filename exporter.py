@@ -28,17 +28,17 @@ def fmt(v):
 
 
 def collect_final_rows(exam_dir: str) -> List[dict]:
-    """Segment rows from the (hand-corrected) *_annotated.txt files."""
+    """Segment rows from the (hand-corrected) Assessment/*.txt files."""
     rows = []
     for q in sorted(os.listdir(exam_dir), key=qkey):
         ad = os.path.join(exam_dir, q, "Assessment")
         if not os.path.isdir(ad):
             continue
         for f in sorted(os.listdir(ad), key=natural):
-            if not f.endswith("_annotated.txt"):
+            if not f.lower().endswith(".txt"):
                 continue
             p = os.path.join(ad, f)
-            sid = f[: -len("_annotated.txt")]
+            sid = os.path.splitext(f)[0]
             name, rsegs = ref_for_annotated(p)
             segs = parse_segments(read_text(p))[1]
             if not rsegs or len(segs) != len(rsegs):
@@ -158,7 +158,7 @@ def export_excel(exam_dir: str, mode: str, out_dir: Optional[str] = None) -> str
             add_totals(final, "Final_Grade", "Final")
     else:
         if not final:
-            raise RuntimeError("No annotated files found (Q*/Assessment/*_annotated.txt).")
+            raise RuntimeError("No annotated files found (Q*/Assessment/*.txt).")
         h, l = add_totals(final, "Final_Grade", "Final")
         _write_sheet(wb.create_sheet("Final"), h, l)
         aimap = {(r["Student_ID"], r["Question_ID"], int(r["Segment_ID"])): r for r in ai}
