@@ -35,7 +35,7 @@ Hidden folders/files (`.DS_Store`, `._S123.txt`) in the exam folder are ignored.
 
 ## What it does (per question folder)
 1. LLM inserts the reference's `/** ASSESSMENT ... */` blocks into each student file ->
-   `Q1/Assessment/S12345_annotated.txt` (rejected and retried if the student code was altered or the block count is wrong).
+   `Q1/Assessment/S12345.txt` (rejected and retried if the student code was altered or the block count is wrong).
 2. Splits student and reference files into `Q1/Assessment/segment_1/`, `segment_2/`, ... (`S12345.txt`, `RefCode.txt`).
 3. Extracts features (student segment vs reference segment) and predicts with the model whose name ends in
    `_best_<RefScore of that segment>.joblib`.
@@ -168,7 +168,7 @@ the training-script port (the ML models depend on them).
 
 ## Manual Assessment on original and annotated files
 Segmenting (*Code Segmentation* mode) and grading (*Code Grading* mode, grade table, reusable feedbacks, ML / LLM score buttons) work on original
-student files (`S#####.txt`) as well as on `Assessment/*_annotated.txt` files. On an original file the RefScore column comes from its
+student files (`S#####.txt`) as well as on `Assessment/*.txt` files. On an original file the RefScore column comes from its
 RefCode; a `.bak` copy is made before the first save. Blocks you place in originals can be reused by the AI tab with *Use existing
 segment annotations*. The grader name defaults to the computer name and *Detect violations* is off by default. Every button has a hover hint.
 
