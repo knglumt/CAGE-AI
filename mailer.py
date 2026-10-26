@@ -37,14 +37,14 @@ def _read(p):
 
 
 def student_files(exam_dir: str, sid: str, variant: str = "annotated"):
-    """[(question, path, ref_path)] for one student. variant "annotated": Assessment/<ID>_annotated.txt (original file if
+    """[(question, path, ref_path)] for one student. variant "annotated": Assessment/<ID>.txt (original file if
     there is none); "student": the original student file (annotated file if the original is missing)."""
     out = []
     for q in sorted(os.listdir(exam_dir)):
         qd = os.path.join(exam_dir, q)
         if not os.path.isdir(qd) or q.lower() in ("results", "mlmodels") or q.startswith("."):
             continue
-        ann = os.path.join(qd, "Assessment", f"{sid}_annotated.txt")
+        ann = os.path.join(qd, "Assessment", f"{sid}.txt")
         orig = next((os.path.join(qd, f) for f in sorted(os.listdir(qd))
                      if os.path.isfile(os.path.join(qd, f)) and re.match(rf"^{re.escape(sid)}(\b|_|\.)", f, re.I)), None)
         if variant == "student":
@@ -55,7 +55,7 @@ def student_files(exam_dir: str, sid: str, variant: str = "annotated"):
             continue
         ref = None
         try:
-            if path.endswith("_annotated.txt"):
+            if os.path.basename(os.path.dirname(path)).lower() == "assessment":
                 name, _ = ref_for_annotated(path)
             else:
                 name, _ = ref_for_text(qd, _read(path))
@@ -90,7 +90,7 @@ def build_body(exam_dir: str, sid: str, mode: str, ai_rows: list, variant: str =
             if True:
                 txt = _read(p)
                 segs = parse_segments(txt)[1]
-                _, rsegs = ref_for_annotated(p) if p.endswith("_annotated.txt") else ref_for_text(os.path.dirname(p), txt)
+                _, rsegs = ref_for_annotated(p) if os.path.basename(os.path.dirname(p)).lower() == "assessment" else ref_for_text(os.path.dirname(p), txt)
                 if segs:
                     t = sum(float(s.grade) for s in segs)
                     mx = sum(float(s.grade) for s in rsegs) if len(rsegs) == len(segs) else None
