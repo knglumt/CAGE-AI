@@ -164,7 +164,7 @@ class Pipeline:
 
     def segment_originals(self, exam_dir: str) -> dict:
         """Apply the selected segmentation to the ORIGINAL student files, updating them in place (a .bak copy of each
-        original is kept the first time). Existing blocks, grades and feedback in the file are replaced."""
+        original is kept in the backup/ subfolder the first time). Existing blocks, grades and feedback in the file are replaced."""
         questions = self.discover(exam_dir)
         if not questions:
             raise RuntimeError("No question folders with RefCode files found in the selected folder.")
@@ -184,8 +184,10 @@ class Pipeline:
                 annotated = self._segment(q, sid, ref, text)
                 if len(parse_segments(annotated)[1]) != len(ref.segments):
                     raise RuntimeError("segment count differs from the reference")
-                bak = p + ".bak"
+                bak_dir = os.path.join(os.path.dirname(p), "backup")
+                bak = os.path.join(bak_dir, os.path.basename(p) + ".bak")
                 if not os.path.exists(bak):
+                    os.makedirs(bak_dir, exist_ok=True)
                     atomic_write(bak, raw)
                 atomic_write(p, annotated)
                 with self._lock:
@@ -205,7 +207,7 @@ class Pipeline:
             with ThreadPoolExecutor(workers) as ex:
                 list(ex.map(work, jobs))
         self.log(f"Student Code Segmentation finished: {res['done']} files updated, {res['failed']} failed "
-                 f"(originals kept as <file>.bak).")
+                 f"(originals kept as backup/<file>.bak).")
         return res
 
     # ------------------------------------------------------------------ per student/question
