@@ -100,7 +100,7 @@ def run_gui():
     segbtn = ttk.Button(segrow, text="Student Code Segmentation")
     tip(segbtn, "Applies the selected segmentation to the ORIGINAL student files and updates them: the /** ASSESSMENT */ blocks "
                 "are inserted at the segment boundaries (existing blocks, grades and feedback in those files are replaced). "
-                "A copy of each original is kept as <file>.bak. Nothing is scored.")
+                "A copy of each original is kept as backup/<file>.bak. Nothing is scored.")
     segbtn.pack(side="left", padx=6)
 
     mlrow = ttk.Frame(tab1, padding=(10, 2))
@@ -287,7 +287,7 @@ def run_gui():
                 "Student Code Segmentation",
                 f"Segment ALL original student files with '{seg_cb.get()}' and update the files in place?\n\n"
                 "Existing assessment blocks, grades and feedback in them are replaced. A copy of each original is kept as "
-                "<file>.bak (only the first time)."):
+                "backup/<file>.bak (only the first time)."):
             return
         stop.clear()
         start.configure(state="disabled")
