@@ -143,7 +143,7 @@ class FileBrowser(ttk.Frame):
         tip(ttk.Button(tb, text="Check Segments", command=self.audit),
             "List the annotated files with a wrong number of segments or missing / invalid grades.").pack(side="left", padx=(8, 2))
         tip(ttk.Button(tb, text="Save", command=self.save),
-            "Write the file to disk (Ctrl+S / Cmd+S). A .bak copy of the original is kept the first time.").pack(side="left", padx=2)
+            "Write the file to disk (Ctrl+S / Cmd+S). A .bak copy of the original is kept in the backup/ folder the first time.").pack(side="left", padx=2)
         tip(ttk.Button(tb, text="Reload", command=lambda: self.load(self.path, force=True)),
             "Re-read the file from disk and discard unsaved changes.").pack(side="left", padx=2)
         tip(ttk.Button(tb, text="Update final scores", command=self.export),
@@ -576,9 +576,11 @@ class FileBrowser(ttk.Frame):
                     "No = keep the version on disk (use Reload to see it)."):
                 return False
         if self._kind() and disk is not None:
-            bak = self.path + ".bak"
+            bak_dir = os.path.join(os.path.dirname(self.path), "backup")
+            bak = os.path.join(bak_dir, os.path.basename(self.path) + ".bak")
             if not os.path.exists(bak):
                 try:
+                    os.makedirs(bak_dir, exist_ok=True)
                     shutil.copy2(self.path, bak)
                 except OSError:
                     pass
