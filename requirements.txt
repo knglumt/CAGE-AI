@@ -6,6 +6,7 @@ joblib
 requests
 networkx
 xgboost
+catboost        # needed to load the CatBoostClassifier_ models (e.g. CatBoostClassifier_best_6)
 openpyxl
 # strongly recommended for accurate ML scores (the models were trained on all-MiniLM-L6-v2 embeddings); pick ONE:
 # sentence-transformers

@@ -47,7 +47,18 @@ def default_features(n_inputs: Optional[int]) -> List[str]:
 
 
 def _register_xgb_wrapper():
-    """The training script pickled its XGBClassifier_ wrapper from __main__; recreate it so such models load."""
+    """The training script pickled its XGBClassifier_ / CatBoostClassifier_ / RoundedRegressor wrappers from
+    __main__; recreate them so such models load. The exact training classes live in cage_wrappers.py (next to
+    this file); the inline XGBClassifier_ below is only a fallback when that module is missing."""
+    try:
+        here = os.path.dirname(os.path.abspath(__file__))
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import cage_wrappers
+        cage_wrappers.register_in_main()
+        return
+    except Exception:
+        pass
     try:
         from sklearn.base import BaseEstimator, ClassifierMixin
         from sklearn.preprocessing import LabelEncoder
@@ -173,7 +184,10 @@ class MLScorer:
             try:
                 return joblib.load(path)
             except AttributeError as e:
-                m = _re.search(r"Can't get attribute '(\w+)' on <module '__main__'", str(e))
+                # Python <= 3.13: "Can't get attribute 'X' on <module '__main__' ...>"
+                # Python 3.14:    "module '__main__' has no attribute 'X'"
+                m = (_re.search(r"Can't get attribute '(\w+)' on <module '__main__'", str(e))
+                     or _re.search(r"module '__main__' has no attribute '(\w+)'", str(e)))
                 main = sys.modules.get("__main__")
                 if not m or main is None:
                     raise
